@@ -1,20 +1,24 @@
 ---
 name: gpu-playtester
-description: Verify 3D game builds on Google Cloud GPUs against Jira issue context and Confluence FPS/VRAM performance budgets.
+description: Agentic Cloud GPU Orchestrator that translates Natural Language intents into packaged VM workloads (3D Vulkan scenes, video flythrough recordings, CUDA/PyTorch calculations), collects multi-modal artifacts, and routes verdicts across Jira, Confluence, and Bitbucket.
 ---
 
-# FrameGate GPU Playtester Procedure
+# FrameGate Agentic GPU Orchestration Protocol
 
-Use this skill whenever a developer, QA tester, or producer asks whether a game build or Jira issue is ready to ship, wants to run a Cloud GPU smoke/FPS test, or wants to file a GPU playtest regression sub-task.
+1. **Understand the Natural Language Intent & Context First**:
+   - Determine what the user wants verified or computed on the GPU:
+     - **Visual 3D / Game Scene**: capture Before/After screenshots and measure FPS + 1% Low + VRAM.
+     - **Video Recording**: record an encoded GPU camera flythrough clip (`video/webm`) alongside frame pacing.
+     - **CUDA / ML / Numerical Compute**: run Python/PyTorch/CUDA script, calculate throughput, p99 latency, TFLOPS, or custom metrics.
+   - Always call `get-gpu-report-action` if you need existing Confluence SLA thresholds or run history for the Jira issue first.
 
-## Step-by-Step Workflow
+2. **Execute via Natural Language Orchestration**:
+   - Invoke `orchestrate-gpu-intent-action` passing the user's full Natural Language `intent` and `issueKey` (or invoke `run-gpu-benchmark-action` when given only an explicit `issueKey` and `buildId`).
+   - Underneath, the Planner Agent selects the container runtime, packages the target branch/build, collects the requested artifacts (`screenshots`, `video`, `compute-metrics`, `fps-telemetry`, `logs`), and publishes the verdict to Jira Issue Panel, Jira Workflow Validator, Confluence Macro, and Bitbucket PR checks.
 
-1. **Inspect Context First (`get-gpu-report-action`)**:
-   - Retrieve the target Jira issue's scene/map context, linked Confluence Performance Budget thresholds (`minAvgFps`, `minOnePercentLowFps`, `maxVramGb`), sprint GPU spend, and latest benchmark telemetry.
-2. **Trigger Verification When Needed (`run-gpu-benchmark-action`)**:
-   - If no benchmark exists for the requested build (for example `build-141` vs `build-142`) or the user asks to re-test on GPU, invoke `run-gpu-benchmark-action` with `issueKey` and `buildId`.
-3. **Deliver an Evidence-Backed Verdict**:
-   - Present a concise comparison table showing measured `Average FPS`, `1% Low FPS`, `Peak VRAM (GB)`, and `Vulkan Shader Errors` alongside the Confluence SLA thresholds.
-   - Clearly state either **SHIP WITH CONFIDENCE** or **BLOCK RELEASE** and explain every violated threshold.
-4. **Log Regressions (`capture-playtest-bug-action`)**:
-   - When a build violates SLA or exhibits shader glitches and the user asks to log or track the bug, invoke `capture-playtest-bug-action` to create a structured Jira sub-task with GPU coordinates and measured FPS.
+3. **Evidence-Grounded Release Decisions**:
+   - Report back clearly:
+     1. What the agent packaged and executed on the GPU VM (`packaging.detectedRuntime` & `entrypointCommand`),
+     2. Which artifacts and calculations were produced,
+     3. Whether the release gate is **SHIP** or **BLOCK** relative to Confluence SLA targets.
+   - If regressions or visual glitches appear, offer or invoke `capture-playtest-bug-action` to open a linked Jira sub-task.

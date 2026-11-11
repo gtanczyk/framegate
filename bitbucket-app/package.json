@@ -1,0 +1,23 @@
+{
+  "name": "framegate-bitbucket-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "FrameGate Companion App for Bitbucket Cloud — Agentic GPU PR Card & Merge Check Gate",
+  "scripts": {
+    "build:ui": "node scripts/build-ui.mjs",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@forge/api": "^6.0.0",
+    "@forge/bridge": "^5.0.0",
+    "@forge/kvs": "^1.2.0",
+    "@forge/resolver": "^1.7.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

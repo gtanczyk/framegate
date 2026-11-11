@@ -39,6 +39,7 @@ export async function saveGpuConfig(
   };
   delete next.hasServiceAccountSecret;
   delete next.webtriggerUrl;
+  delete next.callbackSecret;
 
   await kvs.set(CONFIG_KEY, next);
   if (serviceAccountJson && serviceAccountJson.trim().length > 0) {

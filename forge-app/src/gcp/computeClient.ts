@@ -87,8 +87,20 @@ export function buildSpotGpuInstancePayload(params: {
   sceneName: string;
   callbackUrl: string;
   callbackSecret: string;
+  plan?: unknown;
 }) {
-  const { config, instanceName, runId, issueKey, buildId, sceneName, callbackUrl, callbackSecret } = params;
+  const {
+    config,
+    instanceName,
+    runId,
+    issueKey,
+    buildId,
+    sceneName,
+    callbackUrl,
+    callbackSecret,
+    plan,
+  } = params;
+  const planB64 = plan ? Buffer.from(JSON.stringify(plan), 'utf8').toString('base64') : '';
 
   const startupScript = `#!/bin/bash
 set -euo pipefail
@@ -100,6 +112,7 @@ docker run --rm --gpus all \\
   -e ISSUE_KEY="${issueKey}" \\
   -e BUILD_ID="${buildId}" \\
   -e SCENE_NAME="${sceneName}" \\
+  -e PLAN_JSON_B64="${planB64}" \\
   -e CALLBACK_URL="${callbackUrl}" \\
   -e CALLBACK_SECRET="${callbackSecret}" \\
   "${config.runnerImage}"
@@ -166,6 +179,7 @@ export async function dispatchGcpSpotGpuRun(params: {
   sceneName: string;
   callbackUrl: string;
   callbackSecret: string;
+  plan?: unknown;
 }): Promise<{ instanceName: string }> {
   const token = await mintGcpAccessToken(params.serviceAccountRaw);
   const sanitizedKey = params.issueKey.toLowerCase().replace(/[^a-z0-9]/g, '');

@@ -1,0 +1,51 @@
+modules:
+  bitbucket:mergeCheck:
+    - key: framegate-pr-gpu-gate
+      name: FrameGate Agentic GPU Merge Gate
+      description: Blocks merging Pull Requests when the Cloud GPU intent run fails Confluence SLA or CUDA acceptance checks.
+      triggers:
+        - on-merge
+        - on-code-pushed
+      function: bb-merge-check-fn
+
+  bitbucket:repoPullRequestCard:
+    - key: framegate-pr-gpu-card
+      title: FrameGate Agentic GPU
+      resource: bb-pr-ui
+      resolver:
+        function: bb-ui-resolver
+
+  bitbucket:workspaceSettingsMenuPage:
+    - key: framegate-bb-settings
+      title: FrameGate GPU Bridge
+      useAsConfig: true
+      resource: bb-pr-ui
+      resolver:
+        function: bb-ui-resolver
+
+  function:
+    - key: bb-merge-check-fn
+      handler: index.mergeCheckHandler
+    - key: bb-ui-resolver
+      handler: index.uiHandler
+
+resources:
+  - key: bb-pr-ui
+    path: static/pr-card/dist
+
+permissions:
+  scopes:
+    - storage:app
+    - read:pullrequest:bitbucket
+  content:
+    styles:
+      - unsafe-inline
+  external:
+    fetch:
+      backend:
+        - address: https://*.atlassian-dev.net
+
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/00000000-0000-0000-0000-000000000000

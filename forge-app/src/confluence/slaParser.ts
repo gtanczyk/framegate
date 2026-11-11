@@ -132,3 +132,52 @@ export async function resolveIssuePerformanceSla(issueKey: string): Promise<{
 
   return { sla: DEFAULT_SLA, sceneName, issueSummary };
 }
+
+/**
+ * Reads the current Confluence page (when invoked from the FrameGate Confluence Macro)
+ * to extract live SLA thresholds and any referenced Jira issue key (e.g. GAME-142).
+ */
+export async function resolveConfluencePageSlaAndIssue(pageId?: string): Promise<{
+  pageTitle: string;
+  sla: PerformanceSla;
+  detectedIssueKey: string;
+}> {
+  if (!pageId) {
+    return {
+      pageTitle: DEFAULT_SLA.sourceTitle,
+      sla: DEFAULT_SLA,
+      detectedIssueKey: 'GAME-142',
+    };
+  }
+
+  try {
+    const pageRes = await api.asApp().requestConfluence(
+      route`/wiki/api/v2/pages/${pageId}?body-format=storage`,
+      { headers: { Accept: 'application/json' } }
+    );
+    if (pageRes.ok) {
+      const pageData = (await pageRes.json()) as {
+        title?: string;
+        body?: { storage?: { value?: string } };
+      };
+      const storageHtml = pageData.body?.storage?.value || '';
+      const pageTitle = pageData.title || `Strona Confluence #${pageId}`;
+      const sla = parseSlaFromContent(storageHtml, pageTitle);
+      const plain = storageHtml.replace(/<[^>]+>/g, ' ');
+      const issueMatch = plain.match(/\b([A-Z][A-Z0-9]{1,9}-\d+)\b/);
+      return {
+        pageTitle,
+        sla,
+        detectedIssueKey: issueMatch?.[1] || 'GAME-142',
+      };
+    }
+  } catch (err) {
+    console.warn(`[FrameGate] Failed to read Confluence page ${pageId}:`, err);
+  }
+
+  return {
+    pageTitle: DEFAULT_SLA.sourceTitle,
+    sla: DEFAULT_SLA,
+    detectedIssueKey: 'GAME-142',
+  };
+}

@@ -17,21 +17,22 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install Forge backend dependencies
+      - name: Verify Core App (Jira + Confluence + Rovo + MCP)
         working-directory: forge-app
-        run: npm install --no-audit --no-fund
+        run: |
+          npm install --no-audit --no-fund
+          npm run build:ui
+          npm run typecheck
+          npm test
 
-      - name: Build Custom UI (React + Vite)
-        working-directory: forge-app
-        run: npm run build:ui
+      - name: Verify Bitbucket Companion App (Merge Check + PR Card)
+        working-directory: bitbucket-app
+        run: |
+          npm install --no-audit --no-fund
+          node node_modules/esbuild/install.js || true
+          npm run build:ui
+          npm run typecheck
+          npm test
 
-      - name: Typecheck Forge backend
-        working-directory: forge-app
-        run: npm run typecheck
-
-      - name: Run unit tests
-        working-directory: forge-app
-        run: npm test
-
-      - name: Validate Python GPU runner syntax
+      - name: Validate Python On-VM GPU Executor Agent syntax
         run: python3 -m py_compile gpu-runner/runner.py

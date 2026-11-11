@@ -1,8 +1,16 @@
 import Resolver from '@forge/resolver';
 import { webTrigger } from '@forge/api';
-import { resolveIssuePerformanceSla } from './confluence/slaParser';
+import {
+  synthesizeExecutionPlanLocally,
+  synthesizeGpuExecutionPlan,
+} from './agent/intentPlanner';
+import {
+  resolveConfluencePageSlaAndIssue,
+  resolveIssuePerformanceSla,
+} from './confluence/slaParser';
 import { deleteGcpGpuInstance, dispatchGcpSpotGpuRun } from './gcp/computeClient';
 import { createPlaytestBugInJira, postBenchmarkCommentToJira } from './jira/jiraHelpers';
+import { evaluateWorkflowTransitionGate } from './jira/workflowValidator';
 import { createSandboxBenchmarkRun } from './sandbox/demoRuns';
 import {
   addSprintSpendUsd,
@@ -14,21 +22,76 @@ import {
   saveGpuConfig,
   saveIssueRun,
 } from './storage/store';
-import { GpuBenchmarkRun, GpuConfig, PlaytestBugInput } from './types';
-import { handleGpuTelemetryWebtrigger } from './webtrigger/callbackHandler';
+import { GpuBenchmarkRun, GpuConfig, PerformanceSla, PlaytestBugInput } from './types';
+import { handleGpuTelemetryWebtrigger, WebtriggerRequest } from './webtrigger/callbackHandler';
 
 const resolver = new Resolver();
 
+async function seedDefaultShowcaseRuns(params: {
+  issueKey: string;
+  sceneName: string;
+  sla: PerformanceSla;
+  config: GpuConfig;
+}): Promise<GpuBenchmarkRun[]> {
+  const { issueKey, sceneName, sla, config } = params;
+  const brokenPlan = synthesizeExecutionPlanLocally({
+    intent:
+      'Odpal build-141 na scenie bagien, zrób porównanie screenshotów Before/After i sprawdź budżet 60 FPS z Confluence',
+    issueKey,
+    buildId: 'build-141',
+    sceneName,
+    sla,
+    config,
+    originSurface: 'jira',
+  });
+  await saveIssueRun(
+    issueKey,
+    createSandboxBenchmarkRun({
+      issueKey,
+      buildId: 'build-141',
+      sceneName,
+      sla,
+      intent: brokenPlan.intent,
+      plan: brokenPlan,
+    })
+  );
+
+  const fixedPlan = synthesizeExecutionPlanLocally({
+    intent:
+      'Zweryfikuj zoptymalizowany shader w build-142: zbierz screenshoty 1080p, nagraj 6s wideo przelotu kamery i wystaw werdykt na Jira Workflow oraz Bitbucket PR',
+    issueKey,
+    buildId: 'build-142',
+    sceneName,
+    sla,
+    config,
+    originSurface: 'jira',
+  });
+  return saveIssueRun(
+    issueKey,
+    createSandboxBenchmarkRun({
+      issueKey,
+      buildId: 'build-142',
+      sceneName,
+      sla,
+      intent: fixedPlan.intent,
+      plan: fixedPlan,
+    })
+  );
+}
+
 async function executeGpuRunForIssue(params: {
   issueKey: string;
-  buildId: string;
+  buildId?: string;
+  intent?: string;
+  originSurface?: 'jira' | 'confluence' | 'bitbucket' | 'rovo' | 'mcp';
   postComment?: boolean;
 }): Promise<{ run: GpuBenchmarkRun; runs: GpuBenchmarkRun[]; sprintSpendUsd: number }> {
-  const { issueKey, buildId, postComment = true } = params;
-  const [{ sla, sceneName }, config, currentSpend] = await Promise.all([
+  const { issueKey, intent, originSurface = 'jira', postComment = true } = params;
+  const [{ sla, sceneName }, config, currentSpend, saSecret] = await Promise.all([
     resolveIssuePerformanceSla(issueKey),
     getGpuConfig(),
     getSprintSpendUsd(),
+    getGcpServiceAccountSecret(),
   ]);
 
   if (currentSpend >= config.sprintBudgetUsd) {
@@ -37,8 +100,22 @@ async function executeGpuRunForIssue(params: {
     );
   }
 
+  const plan = await synthesizeGpuExecutionPlan({
+    intent:
+      intent ||
+      `Zweryfikuj ${params.buildId || 'build-142'} na scenie "${sceneName}" pod kątem SLA i zbierz screenshoty oraz telemetrię GPU`,
+    issueKey,
+    buildId: params.buildId,
+    sceneName,
+    sla,
+    config,
+    originSurface,
+    serviceAccountRaw: saSecret,
+  });
+
+  const resolvedBuildId = plan.packaging.sourceRef;
+
   if (config.mode === 'gcp') {
-    const saSecret = await getGcpServiceAccountSecret();
     if (!saSecret || !config.gcpProjectId) {
       throw new Error(
         'Tryb Live GCP GPU jest włączony, ale brakuje Project ID lub klucza Service Account JSON w ustawieniach aplikacji.'
@@ -56,17 +133,20 @@ async function executeGpuRunForIssue(params: {
       serviceAccountRaw: saSecret,
       runId,
       issueKey,
-      buildId,
+      buildId: resolvedBuildId,
       sceneName,
       callbackUrl,
       callbackSecret,
+      plan,
     });
 
     const pendingRun: GpuBenchmarkRun = {
       runId,
       issueKey,
-      buildId,
+      buildId: resolvedBuildId,
       sceneName,
+      intent: plan.intent,
+      plan,
       mode: 'gcp',
       gpuModel: `${config.gpuType.toUpperCase()} (${config.gcpZone})`,
       status: 'RUNNING',
@@ -77,7 +157,7 @@ async function executeGpuRunForIssue(params: {
       durationSec: 0,
       estimatedCostUsd: 0,
       fpsSeries: [],
-      summary: `Instancja Spot ${instanceName} uruchomiona w strefie ${config.gcpZone}. Trwa renderowanie sceny "${sceneName}" na GPU...`,
+      summary: `Agent spakował "${plan.packaging.detectedRuntime}" i uruchomił maszynę Spot ${instanceName}. Zbierane artefakty: [${plan.requestedArtifacts.join(', ')}]...`,
       vmInstanceName: instanceName,
       vmTerminated: false,
       createdAt: new Date().toISOString(),
@@ -87,12 +167,14 @@ async function executeGpuRunForIssue(params: {
     return { run: pendingRun, runs, sprintSpendUsd: currentSpend };
   }
 
-  // Default Zero-Config Demo Sandbox Mode (instant verification for judges & dev testing)
+  // Zero-Config Demo Sandbox Mode — executes synthesized NL plan immediately
   const sandboxRun = createSandboxBenchmarkRun({
     issueKey,
-    buildId,
+    buildId: resolvedBuildId,
     sceneName,
     sla,
+    intent: plan.intent,
+    plan,
   });
   const runs = await saveIssueRun(issueKey, sandboxRun);
   const sprintSpendUsd = await addSprintSpendUsd(sandboxRun.estimatedCostUsd);
@@ -115,22 +197,8 @@ resolver.define('getIssueDashboard', async ({ payload, context }) => {
   ]);
 
   let runs = await getIssueRuns(issueKey);
-  // Seed initial showcase runs (#141 regression & #142 fix) on first open in sandbox mode so UI is immediately rich
   if (runs.length === 0 && config.mode === 'sandbox') {
-    const broken = createSandboxBenchmarkRun({
-      issueKey,
-      buildId: 'build-141',
-      sceneName,
-      sla,
-    });
-    await saveIssueRun(issueKey, broken);
-    const fixed = createSandboxBenchmarkRun({
-      issueKey,
-      buildId: 'build-142',
-      sceneName,
-      sla,
-    });
-    runs = await saveIssueRun(issueKey, fixed);
+    runs = await seedDefaultShowcaseRuns({ issueKey, sceneName, sla, config });
   }
 
   return {
@@ -144,17 +212,84 @@ resolver.define('getIssueDashboard', async ({ payload, context }) => {
   };
 });
 
-resolver.define('triggerGpuRun', async ({ payload, context }) => {
-  const p = (payload || {}) as { issueKey?: string; buildId?: string; postComment?: boolean };
+resolver.define('previewIntentPlan', async ({ payload, context }) => {
+  const p = (payload || {}) as { issueKey?: string; buildId?: string; intent?: string };
   const issueKey =
     p.issueKey ||
     (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
     'GAME-142';
-  const buildId = p.buildId || 'build-142';
+  const [{ sla, sceneName }, config] = await Promise.all([
+    resolveIssuePerformanceSla(issueKey),
+    getGpuConfig(),
+  ]);
+  const plan = synthesizeExecutionPlanLocally({
+    intent: p.intent || '',
+    issueKey,
+    buildId: p.buildId,
+    sceneName,
+    sla,
+    config,
+    originSurface: 'jira',
+  });
+  return { plan };
+});
+
+resolver.define('getConfluenceMacroData', async ({ payload, context }) => {
+  const p = (payload || {}) as { issueKeyOverride?: string };
+  const pageId = (
+    context as { extension?: { content?: { id?: string } } }
+  )?.extension?.content?.id;
+
+  const [pageContext, config] = await Promise.all([
+    resolveConfluencePageSlaAndIssue(pageId),
+    getGpuConfig(),
+  ]);
+
+  const issueKey = (p.issueKeyOverride || pageContext.detectedIssueKey || 'GAME-142')
+    .trim()
+    .toUpperCase();
+  const { sceneName, issueSummary } = await resolveIssuePerformanceSla(issueKey);
+
+  let runs = await getIssueRuns(issueKey);
+  if (runs.length === 0 && config.mode === 'sandbox') {
+    runs = await seedDefaultShowcaseRuns({
+      issueKey,
+      sceneName,
+      sla: pageContext.sla,
+      config,
+    });
+  }
+
+  return {
+    pageId: pageId || '',
+    pageTitle: pageContext.pageTitle,
+    issueKey,
+    issueSummary,
+    sceneName,
+    sla: pageContext.sla,
+    mode: config.mode,
+    runs,
+  };
+});
+
+resolver.define('triggerGpuRun', async ({ payload, context }) => {
+  const p = (payload || {}) as {
+    issueKey?: string;
+    buildId?: string;
+    intent?: string;
+    originSurface?: 'jira' | 'confluence';
+    postComment?: boolean;
+  };
+  const issueKey =
+    p.issueKey ||
+    (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
+    'GAME-142';
 
   return executeGpuRunForIssue({
     issueKey,
-    buildId,
+    buildId: p.buildId,
+    intent: p.intent,
+    originSurface: p.originSurface || 'jira',
     postComment: p.postComment ?? true,
   });
 });
@@ -206,7 +341,11 @@ resolver.define('stopGpuInstance', async ({ payload }) => {
 });
 
 resolver.define('getAdminConfig', async () => {
-  const [config, sprintSpendUsd] = await Promise.all([getGpuConfig(), getSprintSpendUsd()]);
+  const [config, sprintSpendUsd, callbackSecret] = await Promise.all([
+    getGpuConfig(),
+    getSprintSpendUsd(),
+    getOrCreateCallbackSecret(),
+  ]);
   let webtriggerUrl = '';
   try {
     webtriggerUrl = await webTrigger.getUrl('gpu-telemetry-callback');
@@ -214,7 +353,7 @@ resolver.define('getAdminConfig', async () => {
     webtriggerUrl = 'Dostępny po wdrożeniu na instancję Jira';
   }
   return {
-    config: { ...config, webtriggerUrl },
+    config: { ...config, webtriggerUrl, callbackSecret },
     sprintSpendUsd,
   };
 });
@@ -224,42 +363,88 @@ resolver.define('saveAdminConfig', async ({ payload }) => {
     config: Partial<GpuConfig>;
     serviceAccountJson?: string;
   };
-  const saved = await saveGpuConfig(config, serviceAccountJson);
+  const [saved, callbackSecret] = await Promise.all([
+    saveGpuConfig(config, serviceAccountJson),
+    getOrCreateCallbackSecret(),
+  ]);
   let webtriggerUrl = '';
   try {
     webtriggerUrl = await webTrigger.getUrl('gpu-telemetry-callback');
   } catch {
     // ignore outside deployed context
   }
-  return { config: { ...saved, webtriggerUrl } };
+  return { config: { ...saved, webtriggerUrl, callbackSecret } };
 });
 
 export const uiHandler = resolver.getDefinitions();
 
-export const webtriggerHandler = handleGpuTelemetryWebtrigger;
+export async function webtriggerHandler(req: WebtriggerRequest) {
+  return handleGpuTelemetryWebtrigger(req, ({ issueKey, buildId, intent, originSurface }) =>
+    executeGpuRunForIssue({ issueKey, buildId, intent, originSurface, postComment: true })
+  );
+}
 
 /**
- * Rovo Agent & Atlassian MCP Action 1: Trigger GPU Benchmark for a Jira Issue
+ * Jira Workflow Validator (`jira:workflowValidator`)
+ * Blocks moving an issue to Done / Ready for Release if the latest GPU execution failed SLA.
  */
-export async function runGpuActionFn(payload: { issueKey?: string; buildId?: string }) {
+export async function workflowGateFn(event: { issue?: { key?: string } }) {
+  const issueKey = (event?.issue?.key || 'GAME-142').trim().toUpperCase();
+  const [runs, { sla }] = await Promise.all([
+    getIssueRuns(issueKey),
+    resolveIssuePerformanceSla(issueKey),
+  ]);
+  return evaluateWorkflowTransitionGate(issueKey, runs, sla);
+}
+
+/**
+ * Primary Agentic Rovo & MCP Action: Orchestrate Cloud GPU Task from Natural Language Intent
+ */
+export async function orchestrateIntentFn(payload: {
+  issueKey?: string;
+  intent?: string;
+  buildId?: string;
+}) {
   const issueKey = (payload?.issueKey || 'GAME-142').trim().toUpperCase();
-  const buildId = (payload?.buildId || 'build-142').trim();
-  const result = await executeGpuRunForIssue({ issueKey, buildId, postComment: true });
+  const result = await executeGpuRunForIssue({
+    issueKey,
+    buildId: payload?.buildId,
+    intent:
+      payload?.intent ||
+      `Uruchom weryfikację GPU dla ${issueKey}, zbierz screenshoty oraz metryki i oceń zgodność z SLA`,
+    originSurface: 'rovo',
+    postComment: true,
+  });
   return {
     issueKey,
-    buildId,
+    buildId: result.run.buildId,
     status: result.run.status,
+    workloadKind: result.run.plan?.workloadKind,
+    packaging: result.run.plan?.packaging,
+    requestedArtifacts: result.run.plan?.requestedArtifacts,
+    deliveryTargets: result.run.plan?.deliveryTargets,
+    artifacts: result.run.artifacts,
+    computeResults: result.run.computeResults,
     avgFps: result.run.avgFps,
     onePercentLowFps: result.run.onePercentLowFps,
     peakVramGb: result.run.peakVramGb,
-    shaderErrors: result.run.shaderErrors,
-    gpuModel: result.run.gpuModel,
     summary: result.run.summary,
   };
 }
 
 /**
- * Rovo Agent & Atlassian MCP Action 2: Get Latest GPU Report & Confluence SLA Context
+ * Rovo Agent & Atlassian MCP Action: Trigger GPU Benchmark for a Jira Issue
+ */
+export async function runGpuActionFn(payload: {
+  issueKey?: string;
+  buildId?: string;
+  intent?: string;
+}) {
+  return orchestrateIntentFn(payload);
+}
+
+/**
+ * Rovo Agent & Atlassian MCP Action: Get Latest GPU Report & Confluence SLA Context
  */
 export async function getReportActionFn(payload: { issueKey?: string }) {
   const issueKey = (payload?.issueKey || 'GAME-142').trim().toUpperCase();
@@ -280,7 +465,7 @@ export async function getReportActionFn(payload: { issueKey?: string }) {
 }
 
 /**
- * Rovo Agent & Atlassian MCP Action 3: Capture a Playtest Bug Sub-task into Jira
+ * Rovo Agent & Atlassian MCP Action: Capture a Playtest Bug Sub-task into Jira
  */
 export async function captureBugActionFn(payload: {
   issueKey?: string;

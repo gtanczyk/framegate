@@ -105,3 +105,75 @@ describe('FrameGate GCP Spot GPU & HMAC Security', () => {
     assert.match(script, /--gpus all/);
   });
 });
+
+import { synthesizeExecutionPlanLocally } from '../src/agent/intentPlanner';
+import { evaluateWorkflowTransitionGate } from '../src/jira/workflowValidator';
+
+describe('FrameGate Agentic NL Intent Planner & Jira Workflow Gate', () => {
+  it('plans video flythrough + screenshots + Bitbucket PR delivery from Polish NL intent', () => {
+    const plan = synthesizeExecutionPlanLocally({
+      intent:
+        'Odpal build-142, nagraj 6s wideo przelotu kamery, zrób screenshoty Before/After i wystaw check na PR w Bitbuckecie',
+      issueKey: 'GAME-142',
+      sceneName: 'Mroczne Bagna',
+      sla: DEFAULT_SLA,
+      config: DEFAULT_GPU_CONFIG,
+      originSurface: 'jira',
+    });
+
+    assert.equal(plan.workloadKind, 'video-flythrough');
+    assert.ok(plan.requestedArtifacts.includes('video'));
+    assert.ok(plan.requestedArtifacts.includes('screenshots'));
+    assert.ok(plan.deliveryTargets.includes('bitbucket-merge-check'));
+    assert.ok(plan.deliveryTargets.includes('jira-workflow-gate'));
+  });
+
+  it('plans PyTorch CUDA numerical benchmark and computes latency/TFLOPS when requested in NL', () => {
+    const plan = synthesizeExecutionPlanLocally({
+      intent:
+        'Uruchom nasz skrypt PyTorch CUDA na karcie L4 dla build-142 i policz p99 latency oraz TFLOPS',
+      issueKey: 'GAME-142',
+      sceneName: 'Model_Inference',
+      sla: DEFAULT_SLA,
+      config: DEFAULT_GPU_CONFIG,
+      originSurface: 'rovo',
+    });
+
+    assert.equal(plan.workloadKind, 'cuda-compute');
+    assert.ok(plan.requestedArtifacts.includes('compute-metrics'));
+    const run = createSandboxBenchmarkRun({
+      issueKey: 'GAME-142',
+      buildId: 'build-142',
+      sceneName: 'Model_Inference',
+      sla: DEFAULT_SLA,
+      intent: plan.intent,
+      plan,
+    });
+    assert.equal(run.status, 'SHIP');
+    assert.ok(run.computeResults?.throughput);
+  });
+
+  it('blocks Jira transition to Done on failed GPU run and allows on SHIP', () => {
+    const emptyGate = evaluateWorkflowTransitionGate('GAME-142', [], DEFAULT_SLA);
+    assert.equal(emptyGate.result, false);
+
+    const blockedRun = createSandboxBenchmarkRun({
+      issueKey: 'GAME-142',
+      buildId: 'build-141',
+      sceneName: 'Bagna',
+      sla: DEFAULT_SLA,
+    });
+    const blockedGate = evaluateWorkflowTransitionGate('GAME-142', [blockedRun], DEFAULT_SLA);
+    assert.equal(blockedGate.result, false);
+    assert.match(blockedGate.errorMessage || '', /ZABLOKOWANY/);
+
+    const shipRun = createSandboxBenchmarkRun({
+      issueKey: 'GAME-142',
+      buildId: 'build-142',
+      sceneName: 'Bagna',
+      sla: DEFAULT_SLA,
+    });
+    const shipGate = evaluateWorkflowTransitionGate('GAME-142', [shipRun, blockedRun], DEFAULT_SLA);
+    assert.equal(shipGate.result, true);
+  });
+});

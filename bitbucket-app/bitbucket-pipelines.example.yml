@@ -1,0 +1,48 @@
+# ==============================================================================
+# Przykładowy pipeline Bitbucket Cloud zlecający intencję NL do Agenta FrameGate
+# Wymagane zmienne Repository Variables w Bitbuckecie:
+#   FRAMEGATE_WEBTRIGGER_URL  — adres z panelu Admina FrameGate w Jirze
+#   FRAMEGATE_HMAC_SECRET     — współdzielony sekret HMAC z panelu Admina Jiry
+# ==============================================================================
+image: python:3.11-slim
+
+pipelines:
+  pull-requests:
+    "**":
+      - step:
+          name: Orchestrate Agentic Cloud GPU Verification (FrameGate)
+          script:
+            - |
+              python3 - <<'EOF'
+              import hashlib, hmac, json, os, re, urllib.request
+
+              branch = os.environ.get("BITBUCKET_BRANCH", "feature/GAME-142")
+              commit = os.environ.get("BITBUCKET_COMMIT", "local00")[:7]
+              m = re.search(r"([A-Z][A-Z0-9]+-\d+)", branch, re.I)
+              issue_key = m.group(1).upper() if m else "GAME-142"
+
+              body = json.dumps({
+                  "action": "trigger",
+                  "issueKey": issue_key,
+                  "buildId": f"commit-{commit}",
+                  "intent": (
+                      f"Spakuj i uruchom gałąź {branch} (commit {commit}) na GPU L4: "
+                      "zbierz screenshoty Before/After, nagraj 6s wideo przelotu i wystaw Merge Check oraz Jira Gate."
+                  ),
+              }).encode("utf-8")
+
+              secret = os.environ["FRAMEGATE_HMAC_SECRET"].encode("utf-8")
+              sig = hmac.new(secret, body, hashlib.sha256).hexdigest()
+
+              req = urllib.request.Request(
+                  os.environ["FRAMEGATE_WEBTRIGGER_URL"],
+                  data=body,
+                  method="POST",
+                  headers={
+                      "Content-Type": "application/json",
+                      "X-Framegate-Signature": sig,
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  print("FrameGate Agent response:", resp.read().decode("utf-8"))
+              EOF
