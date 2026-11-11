@@ -1,0 +1,21 @@
+{
+  "name": "framegate-forge-app",
+  "version": "0.1.0",
+  "private": true,
+  "description": "FrameGate: Cloud GPU Game Verifier & Playtest Rig for Jira, Confluence, Rovo & MCP",
+  "scripts": {
+    "build:ui": "npm --prefix static/issue-panel install --no-audit --no-fund && npm --prefix static/issue-panel run build",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "@forge/api": "^8.5.0",
+    "@forge/kvs": "^2.1.2",
+    "@forge/resolver": "^2.0.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

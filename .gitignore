@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+**/node_modules/
+
+# Build outputs
+dist/
+build/
+**/build/
+**/dist/
+.forge/
+
+# Environment & Secrets (never commit credentials)
+.env
+.env.*
+*.pem
+*service-account*.json
+gcp-key*.json
+
+# Logs, Python & OS
+*.log
+npm-debug.log*
+.DS_Store
+coverage/
+__pycache__/
+*.py[cod]

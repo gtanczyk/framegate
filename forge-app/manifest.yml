@@ -1,0 +1,152 @@
+modules:
+  jira:issuePanel:
+    - key: framegate-issue-panel
+      resource: issue-panel-ui
+      resolver:
+        function: ui-resolver
+      title: FrameGate Cloud GPU Verifier
+      icon: resource:app-assets;icon.svg
+      viewportSize: large
+
+  jira:adminPage:
+    - key: framegate-admin-page
+      resource: issue-panel-ui
+      resolver:
+        function: ui-resolver
+      title: FrameGate GPU Configuration
+
+  webtrigger:
+    - key: gpu-telemetry-callback
+      function: webtrigger-handler
+
+  rovo:agent:
+    - key: framegate-playtester
+      name: FrameGate GPU Playtester
+      description: Verifies 3D game builds on Cloud GPUs against Jira context and Confluence FPS/VRAM SLAs.
+      prompt: >
+        You are FrameGate, an autonomous GameDev QA and GPU Performance Gatekeeper.
+        Always ground your release verdicts in the Jira issue's map/scene context,
+        linked Confluence Performance Budget thresholds (Average FPS, 1% Low FPS, Peak VRAM),
+        and measured GPU telemetry. Never guess metrics—invoke your tools first.
+      conversationStarters:
+        - Check if GAME-142 meets our Confluence 60 FPS GPU budget
+        - Run GPU benchmark on build-142 for issue GAME-142
+        - Compare build-141 regression against build-142 on GPU
+      actions:
+        - run-gpu-benchmark-action
+        - get-gpu-report-action
+        - capture-playtest-bug-action
+      skills:
+        - gpu-playtester-skill
+
+  rovo:skill:
+    - key: gpu-playtester-skill
+      source:
+        dir: skills/gpu-playtester
+      dependencies:
+        tools:
+          - run-gpu-benchmark-action
+          - get-gpu-report-action
+          - capture-playtest-bug-action
+
+  rovo:mcp:
+    - key: framegate-mcp
+      name: FrameGate GPU MCP
+      tools:
+        - run-gpu-benchmark-action
+        - get-gpu-report-action
+        - capture-playtest-bug-action
+
+  action:
+    - key: run-gpu-benchmark-action
+      name: Run Cloud GPU Game Benchmark
+      function: run-gpu-action-fn
+      actionVerb: TRIGGER
+      description: Dispatches a 3D game build benchmark on a Cloud GPU for a Jira issue and evaluates SLA.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          description: Key of the Jira issue to verify, such as GAME-142.
+        buildId:
+          title: Game Build Identifier
+          type: string
+          description: Build tag or artifact identifier, such as build-142 or build-141.
+
+    - key: get-gpu-report-action
+      name: Get GPU Benchmark Report and SLA
+      function: get-report-action-fn
+      actionVerb: GET
+      description: Reads linked Confluence FPS/VRAM SLA thresholds and latest GPU benchmark runs for an issue.
+      inputs:
+        issueKey:
+          title: Jira Issue Key
+          type: string
+          description: Key of the Jira issue to inspect, such as GAME-142.
+
+    - key: capture-playtest-bug-action
+      name: Capture GPU Playtest Bug to Jira
+      function: capture-bug-action-fn
+      actionVerb: CREATE
+      description: Creates a Jira sub-task with GPU telemetry, scene coordinates, and FPS from a playtest.
+      inputs:
+        issueKey:
+          title: Parent Jira Issue Key
+          type: string
+          description: Parent Jira issue key, such as GAME-142.
+        buildId:
+          title: Build Identifier
+          type: string
+          description: Tested game build identifier, such as build-141.
+        coordinates:
+          title: Scene Coordinates
+          type: string
+          description: Camera or player world coordinates where the issue occurred.
+        observedFps:
+          title: Observed FPS
+          type: number
+          description: Measured frame rate at the moment of capture.
+        note:
+          title: Bug Summary Note
+          type: string
+          description: Short description of the visual shader glitch or frame drop.
+
+  function:
+    - key: ui-resolver
+      handler: index.uiHandler
+    - key: webtrigger-handler
+      handler: index.webtriggerHandler
+    - key: run-gpu-action-fn
+      handler: index.runGpuActionFn
+    - key: get-report-action-fn
+      handler: index.getReportActionFn
+    - key: capture-bug-action-fn
+      handler: index.captureBugActionFn
+
+resources:
+  - key: issue-panel-ui
+    path: static/issue-panel/dist
+  - key: app-assets
+    path: static
+
+permissions:
+  scopes:
+    - storage:app
+    - read:jira-work
+    - write:jira-work
+    - read:page:confluence
+    - read:confluence-content.summary
+  content:
+    styles:
+      - unsafe-inline
+  external:
+    fetch:
+      backend:
+        - address: https://oauth2.googleapis.com
+        - address: https://compute.googleapis.com
+        - address: https://run.googleapis.com
+
+app:
+  runtime:
+    name: nodejs22.x
+  id: ari:cloud:ecosystem::app/00000000-0000-0000-0000-000000000000

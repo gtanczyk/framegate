@@ -1,0 +1,111 @@
+name: Forge Deploy & Provision
+
+on:
+  workflow_dispatch:
+    inputs:
+      target_site:
+        description: "Docelowa instancja Atlassian (np. tanczyk-26.atlassian.net)"
+        required: true
+        default: "tanczyk-26.atlassian.net"
+        type: string
+      provision_rovo_demo_site:
+        description: "Uruchom także forge site provision i zainstaluj na Demo Site z Rovo"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref_name }}
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Verify Forge Secrets are set
+        run: |
+          if [[ -z "${FORGE_EMAIL}" || -z "${FORGE_API_TOKEN}" ]]; then
+            echo "::error::Brak sekretów FORGE_EMAIL lub FORGE_API_TOKEN w ustawieniach GitHub Actions!"
+            exit 1
+          fi
+
+      - name: Install Forge CLI
+        run: |
+          npm install -g @forge/cli@15 --omit=optional --no-audit --no-fund
+          forge settings set usage-analytics false
+
+      - name: Install & Build FrameGate App
+        working-directory: forge-app
+        run: |
+          npm install --no-audit --no-fund
+          npm run build:ui
+          npm run typecheck
+          npm test
+
+      - name: Register Forge App ID on first run
+        working-directory: forge-app
+        run: |
+          if grep -q "00000000-0000-0000-0000-000000000000" manifest.yml; then
+            echo "Rejestracja nowego identyfikatora aplikacji FrameGate w Atlassian Developer Console..."
+            DEV_SPACE_ID=$(forge developer-spaces list --json 2>/dev/null | node -e '
+              try {
+                const raw = require("fs").readFileSync(0, "utf8");
+                const start = raw.indexOf("[");
+                const arr = start >= 0 ? JSON.parse(raw.slice(start)) : [];
+                process.stdout.write(Array.isArray(arr) && arr[0]?.id ? arr[0].id : "");
+              } catch {
+                process.stdout.write("");
+              }
+            ')
+            if [[ -n "${DEV_SPACE_ID}" ]]; then
+              echo "Wykryto Developer Space ID: ${DEV_SPACE_ID}"
+              forge register --personal --developer-space-id "${DEV_SPACE_ID}" --accept-terms "FrameGate GPU Verifier"
+            else
+              printf "FrameGateDevSpace\n" | forge register --personal --accept-terms "FrameGate GPU Verifier" \
+                || forge register --accept-terms "FrameGate GPU Verifier"
+            fi
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add manifest.yml
+            git commit -m "chore(forge): persist registered FrameGate app.id [skip ci]"
+            git push origin HEAD:${{ github.ref_name }}
+          else
+            echo "Aplikacja posiada już zarejestrowane app.id w manifest.yml."
+          fi
+
+      - name: Deploy to Forge (development)
+        working-directory: forge-app
+        run: forge deploy --non-interactive -e development
+
+      - name: Install / Upgrade on Target Jira & Confluence Site
+        working-directory: forge-app
+        env:
+          TARGET_SITE: ${{ inputs.target_site || 'tanczyk-26.atlassian.net' }}
+        run: |
+          echo "Instalacja / aktualizacja FrameGate na ${TARGET_SITE}..."
+          forge install --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product jira -e development \
+            || forge install --upgrade --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product jira -e development
+          forge install --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product confluence -e development \
+            || forge install --upgrade --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product confluence -e development \
+            || echo "Confluence nie jest aktywne na ${TARGET_SITE} lub już zainstalowane — pomijam."
+
+      - name: Optional — Provision & Install on Rovo-Enabled Demo Site
+        if: ${{ inputs.provision_rovo_demo_site == true }}
+        working-directory: forge-app
+        run: |
+          echo "Sprawdzanie / tworzenie 90-dniowego Demo Development Site z Rovo..."
+          forge site provision || true
+          forge install --demo-site --non-interactive --confirm-scopes --product jira -e development \
+            || forge install --demo-site --upgrade --non-interactive --confirm-scopes --product jira -e development || true
