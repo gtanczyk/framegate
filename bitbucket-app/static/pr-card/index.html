@@ -6,23 +6,56 @@
     <title>FrameGate Cloud GPU PR Gate</title>
     <style>
       :root {
+        --bg-card: #ffffff;
+        --bg-subtle: #f7f8fa;
+        --border: #dcdfe4;
+        --border-subtle: #ebecf0;
+        --text-primary: #172b4d;
+        --text-secondary: #44546f;
+        --text-muted: #626f86;
+        --accent: #0c66e4;
+        --pass-fg: #1f845a;
+        --pass-bg: #dcfff1;
+        --pass-border: #baf3db;
+        --fail-fg: #c9372c;
+        --fail-bg: #ffeceb;
+        --fail-border: #ffd5d2;
         font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
         font-size: 12.5px;
-        color: #172b4d;
+        color: var(--text-primary);
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg-card: #242a30;
+          --bg-subtle: #1f2429;
+          --border: #363f49;
+          --border-subtle: #2b323a;
+          --text-primary: #e2e8f0;
+          --text-secondary: #9fadbc;
+          --text-muted: #738496;
+          --accent: #579dff;
+          --pass-fg: #4bce97;
+          --pass-bg: rgba(31, 132, 90, 0.18);
+          --pass-border: rgba(75, 206, 151, 0.34);
+          --fail-fg: #f87168;
+          --fail-bg: rgba(201, 55, 44, 0.18);
+          --fail-border: rgba(248, 113, 104, 0.34);
+        }
       }
       body {
         margin: 0;
         padding: 8px;
         background: transparent;
+        color: var(--text-primary);
       }
       .mono {
-        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-family: ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, Consolas, monospace;
         font-variant-numeric: tabular-nums;
       }
       .card {
-        border: 1px solid #dcdfe4;
+        border: 1px solid var(--border);
         border-radius: 8px;
-        background: #ffffff;
+        background: var(--bg-card);
         overflow: hidden;
       }
       .topbar {
@@ -32,8 +65,8 @@
         gap: 8px;
         flex-wrap: wrap;
         padding: 9px 12px;
-        background: #f7f8f9;
-        border-bottom: 1px solid #ebecf0;
+        background: var(--bg-subtle);
+        border-bottom: 1px solid var(--border-subtle);
       }
       .body {
         padding: 10px 12px;
@@ -53,69 +86,71 @@
         font-weight: 600;
         padding: 2px 7px;
         border-radius: 4px;
-        border: 1px solid #dcdfe4;
+        border: 1px solid var(--border);
       }
       .ship {
-        background: #dcfff1;
-        color: #1f845a;
-        border-color: #baf3db;
+        background: var(--pass-bg);
+        color: var(--pass-fg);
+        border-color: var(--pass-border);
       }
       .block {
-        background: #ffeceb;
-        color: #c9372c;
-        border-color: #ffd5d2;
+        background: var(--fail-bg);
+        color: var(--fail-fg);
+        border-color: var(--fail-border);
       }
       .neutral {
-        background: #e9f2ff;
-        color: #0c66e4;
+        background: rgba(12, 102, 228, 0.12);
+        color: var(--accent);
         border-color: transparent;
       }
       .strip {
         display: grid;
-        grid-template-columns: repeat(3, 1fr);
-        border: 1px solid #ebecf0;
+        grid-template-columns: repeat(4, 1fr);
+        border: 1px solid var(--border-subtle);
         border-radius: 6px;
         overflow: hidden;
       }
       .cell {
         padding: 7px 9px;
-        border-right: 1px solid #ebecf0;
+        border-right: 1px solid var(--border-subtle);
       }
       .cell:last-child {
         border-right: none;
       }
       .kpi-label {
-        font-size: 11px;
-        color: #626f86;
+        font-size: 10.5px;
+        color: var(--text-muted);
       }
       .kpi-val {
-        font-size: 13.5px;
+        font-size: 13px;
         font-weight: 600;
         margin-top: 2px;
       }
       input, textarea, select {
         width: 100%;
         box-sizing: border-box;
-        border: 1px solid #dcdfe4;
+        border: 1px solid var(--border);
         border-radius: 6px;
+        background: var(--bg-card);
+        color: var(--text-primary);
         padding: 6px 8px;
         font-size: 12px;
         font-family: inherit;
       }
       button {
-        border: 1px solid #dcdfe4;
+        border: 1px solid var(--border);
         border-radius: 6px;
         padding: 6px 10px;
         font-weight: 600;
         font-size: 12px;
         cursor: pointer;
-        background: #ffffff;
-        color: #172b4d;
+        background: var(--bg-card);
+        color: var(--text-primary);
       }
       button.primary {
-        background: #0c66e4;
+        background: var(--accent);
         color: #ffffff;
-        border-color: #0c66e4;
+        border-color: var(--accent);
       }
     </style>
   </head>
