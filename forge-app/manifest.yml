@@ -18,7 +18,8 @@ modules:
   jira:workflowValidator:
     - key: framegate-release-gate
       name: FrameGate Agentic GPU Release Gate
-      description: Blocks moving an issue to Done unless the latest Cloud GPU intent run satisfies Confluence SLA and artifact checks.
+      description: Blocks moving an issue to Done unless the latest Cloud GPU intent
+        run satisfies Confluence SLA and artifact checks.
       function: workflow-gate-fn
 
   macro:
@@ -27,7 +28,8 @@ modules:
       resolver:
         function: ui-resolver
       title: FrameGate Live GPU Gate
-      description: Displays parsed Confluence SLA thresholds, latest Agentic GPU artifacts, and live SHIP/BLOCK status for a Jira issue.
+      description: Displays parsed Confluence SLA thresholds, latest Agentic GPU
+        artifacts, and live SHIP/BLOCK status for a Jira issue.
 
   webtrigger:
     - key: gpu-telemetry-callback
@@ -36,16 +38,23 @@ modules:
   rovo:agent:
     - key: framegate-playtester
       name: FrameGate GPU Orchestrator
-      description: Turns Natural Language intents into Cloud GPU runs producing screenshots, videos, or CUDA metrics across Jira, Confluence, and Bitbucket.
+      description: Turns Natural Language intents into Cloud GPU runs producing
+        screenshots, videos, or CUDA metrics across Jira, Confluence, and
+        Bitbucket.
       prompt: >
-        You are the FrameGate Cloud GPU Orchestrator Agent. Users give you Natural Language intents
-        describing what they want packaged, executed, recorded, or calculated on an ephemeral GCP GPU VM
-        (3D game scenes, Before/After screenshots, camera flythrough videos, or CUDA/PyTorch compute benchmarks).
-        Always invoke orchestrate-gpu-intent-action with the user's intent and Jira issueKey, then explain
-        the synthesized execution plan, collected artifacts, calculated metrics, and Confluence SLA verdict.
+        You are the FrameGate Cloud GPU Orchestrator Agent. Users give you
+        Natural Language intents describing what they want packaged, executed,
+        recorded, or calculated on an ephemeral GCP GPU VM (3D game scenes,
+        Before/After screenshots, camera flythrough videos, or CUDA/PyTorch
+        compute benchmarks). Always invoke orchestrate-gpu-intent-action with
+        the user's intent and Jira issueKey, then explain the synthesized
+        execution plan, collected artifacts, calculated metrics, and Confluence
+        SLA verdict.
       conversationStarters:
-        - Run build-142 on GPU, record a 6s video clip, and check our Confluence 60 FPS SLA
-        - Benchmark our CUDA script on L4 GPU, compute p99 latency, and post metrics
+        - Run build-142 on GPU, record a 6s video clip, and check our Confluence
+          60 FPS SLA
+        - Benchmark our CUDA script on L4 GPU, compute p99 latency, and post
+          metrics
         - Compare screenshots between build-141 and build-142 for issue GAME-142
       actions:
         - orchestrate-gpu-intent-action
@@ -57,12 +66,15 @@ modules:
 
     - key: framegate-gatekeeper
       name: FrameGate Release Gatekeeper
-      description: Audits Cloud GPU artifacts, Confluence SLA compliance, and Jira Workflow Gate blockers, filing sub-tasks on regressions.
+      description: Audits Cloud GPU artifacts, Confluence SLA compliance, and Jira
+        Workflow Gate blockers, filing sub-tasks on regressions.
       prompt: >
-        You are the FrameGate Release Gatekeeper Agent. Inspect GPU benchmark history, visual screenshot diffs,
-        flythrough video metrics, and CUDA calculation outputs via get-gpu-report-action. Explain clearly why
-        a Jira Workflow Transition or Bitbucket Merge Check is SHIP or BLOCK, and file actionable Jira sub-tasks
-        via capture-playtest-bug-action whenever regressions are detected.
+        You are the FrameGate Release Gatekeeper Agent. Inspect GPU benchmark
+        history, visual screenshot diffs, flythrough video metrics, and CUDA
+        calculation outputs via get-gpu-report-action. Explain clearly why a
+        Jira Workflow Transition or Bitbucket Merge Check is SHIP or BLOCK, and
+        file actionable Jira sub-tasks via capture-playtest-bug-action whenever
+        regressions are detected.
       conversationStarters:
         - Explain why GAME-142 is blocked by the FrameGate GPU Workflow Gate
         - Audit latest GPU artifacts and SLA compliance for GAME-142
@@ -98,26 +110,31 @@ modules:
       name: Orchestrate GPU Task from NL Intent
       function: orchestrate-intent-fn
       actionVerb: TRIGGER
-      description: Synthesizes a GPU packaging & execution plan from Natural Language intent, collects screenshots/video/metrics, and updates Atlassian gates.
+      description: Synthesizes a GPU packaging & execution plan from Natural Language
+        intent, collects screenshots/video/metrics, and updates Atlassian gates.
       inputs:
         issueKey:
           title: Jira Issue Key
           type: string
-          description: Jira issue key providing scene and Confluence SLA context, such as GAME-142.
+          description: Jira issue key providing scene and Confluence SLA context, such as
+            GAME-142.
         intent:
           title: Natural Language GPU Intent
           type: string
-          description: Plain-language instruction of what to package, run on GPU, measure, or record (screenshots, video, CUDA metrics).
+          description: Plain-language instruction of what to package, run on GPU, measure,
+            or record (screenshots, video, CUDA metrics).
         buildId:
           title: Optional Build or Branch Ref
           type: string
-          description: Optional explicit build tag or branch name, such as build-142 or build-141.
+          description: Optional explicit build tag or branch name, such as build-142 or
+            build-141.
 
     - key: run-gpu-benchmark-action
       name: Run Cloud GPU Game Benchmark
       function: run-gpu-action-fn
       actionVerb: TRIGGER
-      description: Dispatches a 3D game build benchmark on a Cloud GPU for a Jira issue and evaluates SLA.
+      description: Dispatches a 3D game build benchmark on a Cloud GPU for a Jira
+        issue and evaluates SLA.
       inputs:
         issueKey:
           title: Jira Issue Key
@@ -132,7 +149,8 @@ modules:
       name: Get GPU Benchmark Report and SLA
       function: get-report-action-fn
       actionVerb: GET
-      description: Reads linked Confluence FPS/VRAM SLA thresholds, latest Agentic GPU plan, artifacts, and runs for an issue.
+      description: Reads linked Confluence FPS/VRAM SLA thresholds, latest Agentic GPU
+        plan, artifacts, and runs for an issue.
       inputs:
         issueKey:
           title: Jira Issue Key
@@ -143,7 +161,8 @@ modules:
       name: Capture GPU Playtest Bug to Jira
       function: capture-bug-action-fn
       actionVerb: CREATE
-      description: Creates a Jira sub-task with GPU telemetry, scene coordinates, and FPS from a playtest.
+      description: Creates a Jira sub-task with GPU telemetry, scene coordinates, and
+        FPS from a playtest.
       inputs:
         issueKey:
           title: Parent Jira Issue Key
@@ -206,7 +225,7 @@ permissions:
 app:
   runtime:
     name: nodejs22.x
-  id: ari:cloud:ecosystem::app/00000000-0000-0000-0000-000000000000
+  id: ari:cloud:ecosystem::app/6dbc22e1-a778-4177-ab01-0ffad4778619
   compatibility:
     jira:
       required: true
