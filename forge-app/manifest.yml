@@ -205,7 +205,7 @@ resources:
   - key: issue-panel-ui
     path: static/issue-panel/dist
   - key: app-assets
-    path: static
+    path: static/assets
 
 permissions:
   scopes:
