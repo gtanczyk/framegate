@@ -103,7 +103,6 @@ def main() -> int:
             [
                 "forge",
                 "register",
-                "--personal",
                 "--developer-space-id",
                 space_id,
                 "--accept-terms",
@@ -117,7 +116,7 @@ def main() -> int:
         flush=True,
     )
     code = run_in_pty(
-        ["forge", "register", "--personal", "--accept-terms", app_name],
+        ["forge", "register", "--accept-terms", app_name],
         dev_space_name=dev_space_name,
     )
     return code
