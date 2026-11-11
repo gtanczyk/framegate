@@ -20,6 +20,7 @@ export interface RemoteGpuStatus {
     minAvgFps: number;
     minOnePercentLowFps: number;
     maxVramGb: number;
+    maxP99LatencyMs?: number;
   };
   latestRun: {
     buildId: string;
@@ -28,6 +29,7 @@ export interface RemoteGpuStatus {
     onePercentLowFps: number;
     peakVramGb: number;
     shaderErrors: number;
+    estimatedCostUsd?: number;
     intent?: string;
     summary: string;
     artifacts?: Array<{ kind: string; title: string }>;
@@ -40,7 +42,7 @@ export function signBridgeMessage(message: string, secret: string): string {
 }
 
 /**
- * Extracts Jira Issue Key (e.g. GAME-142) and build/branch identifier from a Bitbucket PR's
+ * Extracts Jira Issue Key (e.g. ENG-142 / GAME-142) and build/branch identifier from a Bitbucket PR's
  * source branch name or title.
  */
 export function extractIssueAndBuildFromPr(params: {
@@ -53,17 +55,19 @@ export function extractIssueAndBuildFromPr(params: {
   const combined = `${sourceBranch} ${prTitle}`;
 
   const issueMatch = combined.match(/\b([A-Z][A-Z0-9]{1,9}-\d+)\b/i);
-  const issueKey = issueMatch ? issueMatch[1].toUpperCase() : 'GAME-142';
+  const issueKey = issueMatch ? issueMatch[1].toUpperCase() : 'ENG-142';
 
   const buildMatch = combined.match(/\b(build-\d+)\b/i);
   let buildId = buildMatch ? buildMatch[1].toLowerCase() : '';
   if (!buildId) {
-    if (/broken|regres|141|bug/i.test(combined)) {
+    if (/broken|regres|141|bug|nan/i.test(combined)) {
       buildId = 'build-141';
     } else if (params.commitHash) {
       buildId = `commit-${params.commitHash.slice(0, 7)}`;
+    } else if (sourceBranch) {
+      buildId = sourceBranch;
     } else {
-      buildId = 'build-142';
+      buildId = 'fix/water-ssr';
     }
   }
 
@@ -71,7 +75,7 @@ export function extractIssueAndBuildFromPr(params: {
     issueKey,
     buildId,
     prTitle: prTitle || `PR for ${issueKey}`,
-    sourceBranch: sourceBranch || `feature/${issueKey}`,
+    sourceBranch: sourceBranch || `fix/${issueKey.toLowerCase()}-gpu-verify`,
   };
 }
 
@@ -86,85 +90,105 @@ export function evaluateBitbucketMergeCheck(
   if (!run) {
     return {
       success: false,
-      message: `FrameGate GPU Gate: Brak weryfikacji GPU dla ${prCtx.issueKey}. Zleć intencję w karcie FrameGate na PR lub w Jirze.`,
+      message: `FrameGate GPU Gate PENDING: No Cloud GPU verification found for ${prCtx.issueKey}. Trigger verification from the FrameGate PR card or Jira issue panel.`,
     };
   }
 
   if (run.status === 'RUNNING') {
     return {
       success: false,
-      message: `FrameGate GPU Gate: Zadanie GPU (${run.buildId}) nadal wykonuje się w chmurze. Merge wstrzymany do zakończenia pomiarów.`,
+      message: `FrameGate GPU Gate RUNNING: Ephemeral Spot GPU task (${run.buildId}) is still executing. Merge held until SLA telemetry completes.`,
     };
   }
 
   if (run.status !== 'SHIP') {
     return {
       success: false,
-      message: `FrameGate ZABLOKOWAŁ MERGE (${prCtx.issueKey} • ${run.buildId}): ${run.summary}`,
+      message: `FrameGate MERGE BLOCKED (${prCtx.issueKey} · ${run.buildId}): ${run.summary}`,
     };
   }
 
   const artifactsList = (run.artifacts || []).map((a) => a.kind).join(', ') || 'telemetry';
+  if (run.computeResults?.p99LatencyMs !== undefined) {
+    return {
+      success: true,
+      message: `FrameGate GPU Gate PASSED (${prCtx.issueKey} · ${run.buildId}): throughput ${run.computeResults.throughput || 'verified'}, p99 ${run.computeResults.p99LatencyMs} ms, VRAM ${run.peakVramGb.toFixed(1)} GB <= ${gpuStatus.sla.maxVramGb} GB. Evidence: [${artifactsList}].`,
+    };
+  }
+
   return {
     success: true,
-    message: `FrameGate GPU Gate PASSED (${prCtx.issueKey} • ${run.buildId}): ${run.avgFps.toFixed(
+    message: `FrameGate GPU Gate PASSED (${prCtx.issueKey} · ${run.buildId}): ${run.avgFps.toFixed(
       1
     )} FPS, VRAM ${run.peakVramGb.toFixed(1)} GB <= ${
       gpuStatus.sla.maxVramGb
-    } GB SLA. Zebrane artefakty: [${artifactsList}].`,
+    } GB SLA. Evidence: [${artifactsList}].`,
   };
 }
 
 /**
- * Zero-config Sandbox generator so judges & Bitbucket workspaces can test PR Cards & Merge Checks
- * even before linking a remote Jira Webtrigger URL.
+ * Zero-config Sandbox generator for standalone Bitbucket PR testing before linking a remote Jira Webtrigger URL.
  */
 export function buildSandboxPrStatus(
   prCtx: PrContextSummary,
   customIntent?: string
 ): RemoteGpuStatus {
-  const isBroken = /141|broken|regres|fail/i.test(
+  const isBroken = /141|broken|regres|fail|nan/i.test(
     `${prCtx.buildId} ${prCtx.sourceBranch} ${customIntent || ''}`
   );
-  const wantVideo = /film|wideo|video|przelot/i.test(customIntent || '');
-  const wantCompute = /cuda|pytorch|policz|oblicz|latency|tflops/i.test(customIntent || '');
+  const wantVideo = /film|wideo|video|przelot|walkthrough|flythrough|lidar/i.test(
+    customIntent || ''
+  );
+  const wantCompute = /cuda|pytorch|vllm|awq|policz|oblicz|latency|tflops/i.test(
+    customIntent || ''
+  );
 
-  const artifacts: Array<{ kind: string; title: string }> = [
-    { kind: 'screenshots', title: `Porównanie klatek PR (${prCtx.buildId})` },
-    { kind: 'fps-telemetry', title: 'Profil FPS + VRAM (nvidia-smi)' },
-  ];
+  const artifacts: Array<{ kind: string; title: string }> = wantCompute
+    ? [{ kind: 'compute-metrics', title: `CUDA / Tensor Core Telemetry (${prCtx.buildId})` }]
+    : [
+        { kind: 'screenshots', title: `Pixel-Aligned Render Diff (${prCtx.buildId} vs main)` },
+        { kind: 'fps-telemetry', title: 'Frame-Time & VRAM Profile (nvidia-smi)' },
+      ];
+
   if (wantVideo) {
-    artifacts.push({ kind: 'video', title: 'Nagranie 6s przelotu kamery (1080p60 WebM)' });
-  }
-  if (wantCompute) {
-    artifacts.push({ kind: 'compute-metrics', title: 'Obliczenia CUDA FP16 (Latency & TFLOPS)' });
+    artifacts.push({
+      kind: 'video',
+      title: 'Headless Simulation Walkthrough (8.0s 1080p60 NVENC)',
+    });
   }
 
   return {
     issueKey: prCtx.issueKey,
-    sceneName: 'Mroczne Bagna (Level_Swamp_03)',
+    sceneName: wantCompute ? 'vllm_llama3_8b_awq' : 'harbor_dock_pbr',
     sla: {
-      sourceTitle: 'Confluence: Performance Budget Q4 (1080p)',
+      sourceTitle: 'Confluence GPU Quality SLA (1080p Profile)',
       minAvgFps: 60,
       minOnePercentLowFps: 45,
       maxVramGb: 6.0,
+      maxP99LatencyMs: 45.0,
     },
     latestRun: {
       buildId: prCtx.buildId,
       status: isBroken ? 'BLOCK' : 'SHIP',
-      avgFps: isBroken ? 28.4 : 78.4,
-      onePercentLowFps: isBroken ? 16.2 : 62.1,
-      peakVramGb: isBroken ? 6.8 : 4.1,
+      avgFps: wantCompute ? 0 : isBroken ? 27.8 : 78.4,
+      onePercentLowFps: wantCompute ? 0 : isBroken ? 16.4 : 64.1,
+      peakVramGb: isBroken ? 6.8 : 4.2,
       shaderErrors: isBroken ? 1 : 0,
+      estimatedCostUsd: 0.011,
       intent:
         customIntent ||
-        `Zweryfikuj PR (${prCtx.sourceBranch}) dla ${prCtx.issueKey}: zbierz screenshoty, policz FPS/VRAM i wystaw Merge Check`,
+        `Verify PR branch ${prCtx.sourceBranch} (${prCtx.issueKey}) on Spot L4 GPU against Confluence SLA and update Merge Check`,
       summary: isBroken
-        ? `Średnie FPS 28.4 < 60 FPS wymagane w Confluence; szczytowe VRAM 6.8 GB > 6.0 GB; błąd shadera Vulkan.`
-        : `Średnie 78.4 FPS >= 60 FPS SLA, VRAM 4.1 GB <= 6.0 GB, zero błędów shaderów.`,
+        ? `Avg frame rate 27.8 FPS < 60 FPS SLA; peak VRAM 6.8 GB > 6.0 GB; NaN specular shader regression detected.`
+        : wantCompute
+          ? `Sustained 1,482 tok/s on Spot L4 with p99 decode latency 31.2 ms <= 45.0 ms SLA.`
+          : `Avg 78.4 FPS >= 60 FPS SLA, peak VRAM 4.2 GB <= 6.0 GB, 0.14% SSIM pixel delta.`,
       artifacts,
       computeResults: wantCompute
-        ? { throughput: isBroken ? '412 tok/s' : '1,480 tok/s', p99LatencyMs: isBroken ? 64.8 : 16.4 }
+        ? {
+            throughput: isBroken ? '412 tok/s' : '1,482 tok/s',
+            p99LatencyMs: isBroken ? 64.8 : 31.2,
+          }
         : undefined,
     },
   };

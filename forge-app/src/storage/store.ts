@@ -1,31 +1,44 @@
 import { kvs } from '@forge/kvs';
 import { randomBytes } from 'node:crypto';
-import { GpuBenchmarkRun, GpuConfig } from '../types';
+import { GpuBenchmarkRun, GpuConfig, ProjectSpendSummary } from '../types';
 
-const CONFIG_KEY = 'framegate:config:v1';
-const SPEND_KEY = 'framegate:sprint-spend-usd:v1';
+const CONFIG_KEY = 'framegate:config:v2';
+const SPEND_KEY = 'framegate:sprint-spend-usd:v2';
+const PROJECT_SPEND_KEY = 'framegate:project-spend:v2';
+const FLEET_RECENT_KEY = 'framegate:fleet-recent:v2';
 const GCP_SA_SECRET_KEY = 'framegate:gcp-service-account-json';
 const CALLBACK_SECRET_KEY = 'framegate:callback-hmac-secret';
 
 export const DEFAULT_GPU_CONFIG: GpuConfig = {
   mode: 'sandbox',
+  billingMode: 'sandbox',
   gcpProjectId: '',
-  gcpZone: 'europe-west4-a',
+  gcpZone: 'us-central1-a',
   gpuType: 'nvidia-l4',
   machineType: 'g2-standard-4',
   runnerImage: 'ghcr.io/gtanczyk/codegeist2026-gpu-runner:latest',
-  sprintBudgetUsd: 50,
-  defaultTtlMinutes: 15,
+  gcsBucket: '',
+  sprintBudgetUsd: 150,
+  maxCostPerRunUsd: 0.35,
+  maxConcurrentVms: 4,
+  hardCapStop: true,
+  requireApprovalForA100: true,
+  artifactRetentionDays: 14,
+  defaultTtlMinutes: 10,
 };
 
 export async function getGpuConfig(): Promise<GpuConfig> {
   const stored = (await kvs.get<Partial<GpuConfig>>(CONFIG_KEY)) || {};
   const saSecret = await kvs.getSecret<string>(GCP_SA_SECRET_KEY);
-  return {
+  const merged: GpuConfig = {
     ...DEFAULT_GPU_CONFIG,
     ...stored,
     hasServiceAccountSecret: Boolean(saSecret && saSecret.trim().length > 10),
   };
+  if (!merged.billingMode) {
+    merged.billingMode = merged.mode === 'gcp' ? 'byoc' : 'sandbox';
+  }
+  return merged;
 }
 
 export async function saveGpuConfig(
@@ -33,9 +46,18 @@ export async function saveGpuConfig(
   serviceAccountJson?: string
 ): Promise<GpuConfig> {
   const current = await getGpuConfig();
+  const nextMode =
+    partial.billingMode === 'byoc'
+      ? 'gcp'
+      : partial.billingMode === 'sandbox'
+        ? 'sandbox'
+        : partial.mode || current.mode;
+
   const next: GpuConfig = {
     ...current,
     ...partial,
+    mode: nextMode,
+    billingMode: partial.billingMode || (nextMode === 'gcp' ? 'byoc' : 'sandbox'),
   };
   delete next.hasServiceAccountSecret;
   delete next.webtriggerUrl;
@@ -63,7 +85,7 @@ export async function getOrCreateCallbackSecret(): Promise<string> {
 }
 
 function runsKey(issueKey: string): string {
-  return `framegate:runs:${issueKey.toUpperCase()}`;
+  return `framegate:runs:v2:${issueKey.toUpperCase()}`;
 }
 
 export async function getIssueRuns(issueKey: string): Promise<GpuBenchmarkRun[]> {
@@ -71,12 +93,35 @@ export async function getIssueRuns(issueKey: string): Promise<GpuBenchmarkRun[]>
   return Array.isArray(list) ? list : [];
 }
 
+export async function clearIssueRuns(issueKey: string): Promise<void> {
+  await kvs.set(runsKey(issueKey), []);
+}
+
 export async function saveIssueRun(issueKey: string, run: GpuBenchmarkRun): Promise<GpuBenchmarkRun[]> {
-  const existing = await getIssueRuns(issueKey);
-  const filtered = existing.filter((r) => r.runId !== run.runId);
-  const updated = [run, ...filtered].slice(0, 15);
-  await kvs.set(runsKey(issueKey), updated);
+  const normalizedKey = issueKey.toUpperCase();
+  const projectKey = normalizedKey.split('-')[0] || 'ENG';
+  const enriched: GpuBenchmarkRun = {
+    ...run,
+    issueKey: normalizedKey,
+    projectKey,
+  };
+
+  const existing = await getIssueRuns(normalizedKey);
+  const filtered = existing.filter((r) => r.runId !== enriched.runId);
+  const updated = [enriched, ...filtered].slice(0, 15);
+  await kvs.set(runsKey(normalizedKey), updated);
+
+  // Also maintain workspace-wide recent ephemeral VM fleet table (up to 12 runs)
+  const fleet = (await kvs.get<GpuBenchmarkRun[]>(FLEET_RECENT_KEY)) || [];
+  const nextFleet = [enriched, ...fleet.filter((f) => f.runId !== enriched.runId)].slice(0, 12);
+  await kvs.set(FLEET_RECENT_KEY, nextFleet);
+
   return updated;
+}
+
+export async function getRecentFleetRuns(): Promise<GpuBenchmarkRun[]> {
+  const fleet = await kvs.get<GpuBenchmarkRun[]>(FLEET_RECENT_KEY);
+  return Array.isArray(fleet) ? fleet : [];
 }
 
 export async function getSprintSpendUsd(): Promise<number> {
@@ -84,9 +129,32 @@ export async function getSprintSpendUsd(): Promise<number> {
   return typeof val === 'number' ? Number(val.toFixed(4)) : 0;
 }
 
-export async function addSprintSpendUsd(deltaUsd: number): Promise<number> {
+export async function getProjectSpendBreakdown(): Promise<ProjectSpendSummary[]> {
+  const map = (await kvs.get<Record<string, ProjectSpendSummary>>(PROJECT_SPEND_KEY)) || {};
+  return Object.values(map).sort((a, b) => b.spendUsd - a.spendUsd);
+}
+
+export async function addSprintSpendUsd(deltaUsd: number, issueKey?: string): Promise<number> {
+  const cleanDelta = Math.max(0, deltaUsd);
   const current = await getSprintSpendUsd();
-  const next = Number((current + Math.max(0, deltaUsd)).toFixed(4));
+  const next = Number((current + cleanDelta).toFixed(4));
   await kvs.set(SPEND_KEY, next);
+
+  if (issueKey) {
+    const projectKey = issueKey.toUpperCase().split('-')[0] || 'ENG';
+    const map = (await kvs.get<Record<string, ProjectSpendSummary>>(PROJECT_SPEND_KEY)) || {};
+    const prev = map[projectKey] || { projectKey, runs: 0, spendUsd: 0 };
+    map[projectKey] = {
+      projectKey,
+      runs: prev.runs + 1,
+      spendUsd: Number((prev.spendUsd + cleanDelta).toFixed(4)),
+    };
+    await kvs.set(PROJECT_SPEND_KEY, map);
+  }
+
   return next;
+}
+
+export async function resetWorkspaceBillingCycle(): Promise<void> {
+  await Promise.all([kvs.set(SPEND_KEY, 0), kvs.set(PROJECT_SPEND_KEY, {})]);
 }

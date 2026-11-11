@@ -8,76 +8,36 @@ import {
   resolveConfluencePageSlaAndIssue,
   resolveIssuePerformanceSla,
 } from './confluence/slaParser';
-import { deleteGcpGpuInstance, dispatchGcpSpotGpuRun } from './gcp/computeClient';
-import { createPlaytestBugInJira, postBenchmarkCommentToJira } from './jira/jiraHelpers';
+import {
+  deleteGcpGpuInstance,
+  dispatchGcpSpotGpuRun,
+  mintGcpAccessToken,
+} from './gcp/computeClient';
+import {
+  createPlaytestBugInJira,
+  postBenchmarkCommentToJira,
+  uploadArtifactsToJiraIssue,
+} from './jira/jiraHelpers';
 import { evaluateWorkflowTransitionGate } from './jira/workflowValidator';
 import { createSandboxBenchmarkRun } from './sandbox/demoRuns';
 import {
   addSprintSpendUsd,
+  clearIssueRuns,
   getGcpServiceAccountSecret,
   getGpuConfig,
   getIssueRuns,
   getOrCreateCallbackSecret,
+  getProjectSpendBreakdown,
+  getRecentFleetRuns,
   getSprintSpendUsd,
+  resetWorkspaceBillingCycle,
   saveGpuConfig,
   saveIssueRun,
 } from './storage/store';
-import { GpuBenchmarkRun, GpuConfig, PerformanceSla, PlaytestBugInput } from './types';
+import { GpuBenchmarkRun, GpuConfig, PlaytestBugInput } from './types';
 import { handleGpuTelemetryWebtrigger, WebtriggerRequest } from './webtrigger/callbackHandler';
 
 const resolver = new Resolver();
-
-async function seedDefaultShowcaseRuns(params: {
-  issueKey: string;
-  sceneName: string;
-  sla: PerformanceSla;
-  config: GpuConfig;
-}): Promise<GpuBenchmarkRun[]> {
-  const { issueKey, sceneName, sla, config } = params;
-  const brokenPlan = synthesizeExecutionPlanLocally({
-    intent:
-      'Odpal build-141 na scenie bagien, zrób porównanie screenshotów Before/After i sprawdź budżet 60 FPS z Confluence',
-    issueKey,
-    buildId: 'build-141',
-    sceneName,
-    sla,
-    config,
-    originSurface: 'jira',
-  });
-  await saveIssueRun(
-    issueKey,
-    createSandboxBenchmarkRun({
-      issueKey,
-      buildId: 'build-141',
-      sceneName,
-      sla,
-      intent: brokenPlan.intent,
-      plan: brokenPlan,
-    })
-  );
-
-  const fixedPlan = synthesizeExecutionPlanLocally({
-    intent:
-      'Zweryfikuj zoptymalizowany shader w build-142: zbierz screenshoty 1080p, nagraj 6s wideo przelotu kamery i wystaw werdykt na Jira Workflow oraz Bitbucket PR',
-    issueKey,
-    buildId: 'build-142',
-    sceneName,
-    sla,
-    config,
-    originSurface: 'jira',
-  });
-  return saveIssueRun(
-    issueKey,
-    createSandboxBenchmarkRun({
-      issueKey,
-      buildId: 'build-142',
-      sceneName,
-      sla,
-      intent: fixedPlan.intent,
-      plan: fixedPlan,
-    })
-  );
-}
 
 async function executeGpuRunForIssue(params: {
   issueKey: string;
@@ -87,24 +47,36 @@ async function executeGpuRunForIssue(params: {
   postComment?: boolean;
 }): Promise<{ run: GpuBenchmarkRun; runs: GpuBenchmarkRun[]; sprintSpendUsd: number }> {
   const { issueKey, intent, originSurface = 'jira', postComment = true } = params;
-  const [{ sla, sceneName }, config, currentSpend, saSecret] = await Promise.all([
-    resolveIssuePerformanceSla(issueKey),
+  const normalizedKey = issueKey.trim().toUpperCase();
+  const [{ sla, sceneName }, config, currentSpend, saSecret, recentFleet] = await Promise.all([
+    resolveIssuePerformanceSla(normalizedKey),
     getGpuConfig(),
     getSprintSpendUsd(),
     getGcpServiceAccountSecret(),
+    getRecentFleetRuns(),
   ]);
 
-  if (currentSpend >= config.sprintBudgetUsd) {
+  if (config.hardCapStop !== false && currentSpend >= config.sprintBudgetUsd) {
     throw new Error(
-      `Przekroczono budżet GPU sprintu ($${currentSpend.toFixed(2)} / $${config.sprintBudgetUsd.toFixed(2)}). Zwiększ limit w ustawieniach FrameGate.`
+      `Monthly GPU budget hard cap reached ($${currentSpend.toFixed(2)} / $${config.sprintBudgetUsd.toFixed(2)}). Increase the cycle budget or reset spend in FrameGate Compute & FinOps.`
+    );
+  }
+
+  const activeRunningCount = recentFleet.filter(
+    (r) => r.status === 'RUNNING' && !r.vmTerminated
+  ).length;
+  const maxConc = config.maxConcurrentVms ?? 4;
+  if (activeRunningCount >= maxConc) {
+    throw new Error(
+      `Concurrent Spot GPU quota reached (${activeRunningCount}/${maxConc} active VMs). Wait for an active run to finish or force-terminate a VM in Admin.`
     );
   }
 
   const plan = await synthesizeGpuExecutionPlan({
     intent:
       intent ||
-      `Zweryfikuj ${params.buildId || 'build-142'} na scenie "${sceneName}" pod kątem SLA i zbierz screenshoty oraz telemetrię GPU`,
-    issueKey,
+      `Verify ${params.buildId || 'candidate/head'} on "${sceneName}" against Confluence GPU SLA and collect visual/telemetry evidence`,
+    issueKey: normalizedKey,
     buildId: params.buildId,
     sceneName,
     sla,
@@ -113,12 +85,19 @@ async function executeGpuRunForIssue(params: {
     serviceAccountRaw: saSecret,
   });
 
+  const maxPerRun = config.maxCostPerRunUsd ?? 0.35;
+  if ((plan.estimatedCostUsd ?? 0.012) > maxPerRun) {
+    throw new Error(
+      `Estimated run cost ($${(plan.estimatedCostUsd ?? 0.012).toFixed(3)}) exceeds per-run FinOps ceiling ($${maxPerRun.toFixed(2)}).`
+    );
+  }
+
   const resolvedBuildId = plan.packaging.sourceRef;
 
   if (config.mode === 'gcp') {
     if (!saSecret || !config.gcpProjectId) {
       throw new Error(
-        'Tryb Live GCP GPU jest włączony, ale brakuje Project ID lub klucza Service Account JSON w ustawieniach aplikacji.'
+        'BYOC Customer Cloud mode is enabled, but GCP Project ID or Service Account JSON key is missing in FrameGate Compute & FinOps.'
       );
     }
 
@@ -132,7 +111,7 @@ async function executeGpuRunForIssue(params: {
       config,
       serviceAccountRaw: saSecret,
       runId,
-      issueKey,
+      issueKey: normalizedKey,
       buildId: resolvedBuildId,
       sceneName,
       callbackUrl,
@@ -142,64 +121,68 @@ async function executeGpuRunForIssue(params: {
 
     const pendingRun: GpuBenchmarkRun = {
       runId,
-      issueKey,
+      issueKey: normalizedKey,
       buildId: resolvedBuildId,
       sceneName,
       intent: plan.intent,
       plan,
       mode: 'gcp',
-      gpuModel: `${config.gpuType.toUpperCase()} (${config.gcpZone})`,
+      gpuModel: `${config.gpuType.toUpperCase()} (${config.gcpZone} · Spot)`,
       status: 'RUNNING',
       avgFps: 0,
       onePercentLowFps: 0,
       peakVramGb: 0,
       shaderErrors: 0,
       durationSec: 0,
-      estimatedCostUsd: 0,
+      estimatedCostUsd: plan.estimatedCostUsd ?? 0.012,
       fpsSeries: [],
-      summary: `Agent spakował "${plan.packaging.detectedRuntime}" i uruchomił maszynę Spot ${instanceName}. Zbierane artefakty: [${plan.requestedArtifacts.join(', ')}]...`,
+      summary: `Provisioned ephemeral Spot instance ${instanceName} (hard TTL ${plan.ttlSeconds ?? config.defaultTtlMinutes * 60}s) with "${plan.packaging.detectedRuntime}". Collecting [${plan.requestedArtifacts.join(', ')}]...`,
       vmInstanceName: instanceName,
       vmTerminated: false,
       createdAt: new Date().toISOString(),
     };
 
-    const runs = await saveIssueRun(issueKey, pendingRun);
+    const runs = await saveIssueRun(normalizedKey, pendingRun);
     return { run: pendingRun, runs, sprintSpendUsd: currentSpend };
   }
 
-  // Zero-Config Demo Sandbox Mode — executes synthesized NL plan immediately
+  // Evaluation Sandbox Mode — executes synthesized NL plan immediately & attaches real PNG/JSON evidence to Jira
   const sandboxRun = createSandboxBenchmarkRun({
-    issueKey,
+    issueKey: normalizedKey,
     buildId: resolvedBuildId,
     sceneName,
     sla,
     intent: plan.intent,
     plan,
   });
-  const runs = await saveIssueRun(issueKey, sandboxRun);
-  const sprintSpendUsd = await addSprintSpendUsd(sandboxRun.estimatedCostUsd);
+
+  if (sandboxRun.artifacts && sandboxRun.artifacts.length > 0) {
+    sandboxRun.artifacts = await uploadArtifactsToJiraIssue(normalizedKey, sandboxRun.artifacts);
+  }
+
+  const runs = await saveIssueRun(normalizedKey, sandboxRun);
+  const sprintSpendUsd = await addSprintSpendUsd(sandboxRun.estimatedCostUsd, normalizedKey);
   if (postComment) {
-    await postBenchmarkCommentToJira(issueKey, sandboxRun);
+    await postBenchmarkCommentToJira(normalizedKey, sandboxRun);
   }
   return { run: sandboxRun, runs, sprintSpendUsd };
 }
 
 resolver.define('getIssueDashboard', async ({ payload, context }) => {
-  const issueKey =
+  const issueKey = (
     (payload as { issueKey?: string })?.issueKey ||
     (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
-    'GAME-142';
+    'ENG-142'
+  )
+    .trim()
+    .toUpperCase();
 
-  const [{ sla, sceneName, issueSummary }, config, sprintSpendUsd] = await Promise.all([
+  const [{ sla, sceneName, issueSummary }, config, sprintSpendUsd, runs] = await Promise.all([
     resolveIssuePerformanceSla(issueKey),
     getGpuConfig(),
     getSprintSpendUsd(),
+    getIssueRuns(issueKey),
   ]);
-
-  let runs = await getIssueRuns(issueKey);
-  if (runs.length === 0 && config.mode === 'sandbox') {
-    runs = await seedDefaultShowcaseRuns({ issueKey, sceneName, sla, config });
-  }
 
   return {
     issueKey,
@@ -212,12 +195,27 @@ resolver.define('getIssueDashboard', async ({ payload, context }) => {
   };
 });
 
+resolver.define('clearIssueRuns', async ({ payload, context }) => {
+  const issueKey = (
+    (payload as { issueKey?: string })?.issueKey ||
+    (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
+    'ENG-142'
+  )
+    .trim()
+    .toUpperCase();
+  await clearIssueRuns(issueKey);
+  return { ok: true, runs: [] };
+});
+
 resolver.define('previewIntentPlan', async ({ payload, context }) => {
   const p = (payload || {}) as { issueKey?: string; buildId?: string; intent?: string };
-  const issueKey =
+  const issueKey = (
     p.issueKey ||
     (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
-    'GAME-142';
+    'ENG-142'
+  )
+    .trim()
+    .toUpperCase();
   const [{ sla, sceneName }, config] = await Promise.all([
     resolveIssuePerformanceSla(issueKey),
     getGpuConfig(),
@@ -245,20 +243,13 @@ resolver.define('getConfluenceMacroData', async ({ payload, context }) => {
     getGpuConfig(),
   ]);
 
-  const issueKey = (p.issueKeyOverride || pageContext.detectedIssueKey || 'GAME-142')
+  const issueKey = (p.issueKeyOverride || pageContext.detectedIssueKey || 'ENG-142')
     .trim()
     .toUpperCase();
-  const { sceneName, issueSummary } = await resolveIssuePerformanceSla(issueKey);
-
-  let runs = await getIssueRuns(issueKey);
-  if (runs.length === 0 && config.mode === 'sandbox') {
-    runs = await seedDefaultShowcaseRuns({
-      issueKey,
-      sceneName,
-      sla: pageContext.sla,
-      config,
-    });
-  }
+  const [{ sceneName, issueSummary }, runs] = await Promise.all([
+    resolveIssuePerformanceSla(issueKey),
+    getIssueRuns(issueKey),
+  ]);
 
   return {
     pageId: pageId || '',
@@ -283,7 +274,7 @@ resolver.define('triggerGpuRun', async ({ payload, context }) => {
   const issueKey =
     p.issueKey ||
     (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
-    'GAME-142';
+    'ENG-142';
 
   return executeGpuRunForIssue({
     issueKey,
@@ -296,27 +287,31 @@ resolver.define('triggerGpuRun', async ({ payload, context }) => {
 
 resolver.define('capturePlaytestBug', async ({ payload, context }) => {
   const p = (payload || {}) as Partial<PlaytestBugInput>;
-  const issueKey =
+  const issueKey = (
     p.issueKey ||
     (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
-    'GAME-142';
+    'ENG-142'
+  )
+    .trim()
+    .toUpperCase();
 
   return createPlaytestBugInJira({
     issueKey,
-    buildId: p.buildId || 'build-142',
-    sceneName: p.sceneName || 'Mroczne Bagna',
-    coordinates: p.coordinates || 'x:142.0, y:18.0, z:-89.2',
-    observedFps: Number(p.observedFps ?? 78),
-    note: p.note || 'Artefakt oświetlenia / weryfikacja z chmurowego GPU',
+    buildId: p.buildId || 'candidate/head',
+    sceneName: p.sceneName || 'harbor_dock_pbr',
+    coordinates: p.coordinates || '00:04.2 (x:142.0, y:18.0, z:-89.2)',
+    observedFps: Number(p.observedFps ?? 28),
+    note: p.note || 'GPU verification regression captured from FrameGate evidence',
   });
 });
 
 resolver.define('stopGpuInstance', async ({ payload }) => {
   const { issueKey, runId } = (payload || {}) as { issueKey: string; runId: string };
+  const normalizedKey = (issueKey || 'ENG-142').trim().toUpperCase();
   const [config, saSecret, runs] = await Promise.all([
     getGpuConfig(),
     getGcpServiceAccountSecret(),
-    getIssueRuns(issueKey),
+    getIssueRuns(normalizedKey),
   ]);
 
   const target = runs.find((r) => r.runId === runId);
@@ -332,29 +327,37 @@ resolver.define('stopGpuInstance', async ({ payload }) => {
     target.vmTerminated = true;
     if (target.status === 'RUNNING') {
       target.status = 'BLOCK';
-      target.summary = 'Sesja GPU zatrzymana ręcznie przez użytkownika — naliczanie kosztów wstrzymane.';
+      target.summary = 'Spot GPU instance force-terminated by administrator — billing stopped immediately.';
     }
-    const updated = await saveIssueRun(issueKey, target);
-    return { ok: true, runs: updated };
+    const [updated, recentFleetRuns] = await Promise.all([
+      saveIssueRun(normalizedKey, target),
+      getRecentFleetRuns(),
+    ]);
+    return { ok: true, runs: updated, recentFleetRuns };
   }
-  return { ok: true, runs };
+  const recentFleetRuns = await getRecentFleetRuns();
+  return { ok: true, runs, recentFleetRuns };
 });
 
 resolver.define('getAdminConfig', async () => {
-  const [config, sprintSpendUsd, callbackSecret] = await Promise.all([
+  const [config, sprintSpendUsd, callbackSecret, recentFleetRuns, projectSpend] = await Promise.all([
     getGpuConfig(),
     getSprintSpendUsd(),
     getOrCreateCallbackSecret(),
+    getRecentFleetRuns(),
+    getProjectSpendBreakdown(),
   ]);
   let webtriggerUrl = '';
   try {
     webtriggerUrl = await webTrigger.getUrl('gpu-telemetry-callback');
   } catch {
-    webtriggerUrl = 'Dostępny po wdrożeniu na instancję Jira';
+    webtriggerUrl = 'Provisioned automatically when deployed on Atlassian Cloud';
   }
   return {
     config: { ...config, webtriggerUrl, callbackSecret },
     sprintSpendUsd,
+    recentFleetRuns,
+    projectSpend,
   };
 });
 
@@ -376,6 +379,68 @@ resolver.define('saveAdminConfig', async ({ payload }) => {
   return { config: { ...saved, webtriggerUrl, callbackSecret } };
 });
 
+resolver.define('verifyCloudConnection', async ({ payload }) => {
+  const p = (payload || {}) as {
+    gcpProjectId?: string;
+    gcpZone?: string;
+    gpuType?: string;
+    serviceAccountJson?: string;
+  };
+  const [storedConfig, storedSecret] = await Promise.all([
+    getGpuConfig(),
+    getGcpServiceAccountSecret(),
+  ]);
+  const projectId = (p.gcpProjectId ?? storedConfig.gcpProjectId).trim();
+  const zone = (p.gcpZone ?? storedConfig.gcpZone).trim() || 'us-central1-a';
+  const gpuType = p.gpuType || storedConfig.gpuType;
+  const rawSecret =
+    p.serviceAccountJson && p.serviceAccountJson.trim().length > 10
+      ? p.serviceAccountJson.trim()
+      : storedSecret;
+
+  if (!rawSecret || !projectId) {
+    return {
+      ok: true,
+      mode: 'sandbox',
+      message: `Evaluation Sandbox active — ready for instant polymorphic runs ($0 cloud setup). Provide a GCP Project ID and Service Account JSON to switch to BYOC Spot ${gpuType.toUpperCase()} in ${zone}.`,
+    };
+  }
+
+  try {
+    const token = await mintGcpAccessToken(rawSecret);
+    const zoneUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
+      projectId
+    )}/zones/${encodeURIComponent(zone)}`;
+    const res = await fetch(zoneUrl, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!res.ok) {
+      const txt = await res.text();
+      return {
+        ok: false,
+        mode: 'byoc',
+        message: `OAuth2 token minted, but Compute Engine zone check returned HTTP ${res.status}: ${txt.slice(0, 160)}`,
+      };
+    }
+    return {
+      ok: true,
+      mode: 'byoc',
+      message: `Verified IAM & Compute Engine access on project "${projectId}" (${zone}) for Spot ${gpuType.toUpperCase()} with hypervisor TTL auto-delete.`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      mode: 'byoc',
+      message: err instanceof Error ? err.message : 'GCP IAM verification failed.',
+    };
+  }
+});
+
+resolver.define('resetBillingCycle', async () => {
+  await resetWorkspaceBillingCycle();
+  return { ok: true, sprintSpendUsd: 0, projectSpend: [] };
+});
+
 export const uiHandler = resolver.getDefinitions();
 
 export async function webtriggerHandler(req: WebtriggerRequest) {
@@ -389,7 +454,7 @@ export async function webtriggerHandler(req: WebtriggerRequest) {
  * Blocks moving an issue to Done / Ready for Release if the latest GPU execution failed SLA.
  */
 export async function workflowGateFn(event: { issue?: { key?: string } }) {
-  const issueKey = (event?.issue?.key || 'GAME-142').trim().toUpperCase();
+  const issueKey = (event?.issue?.key || 'ENG-142').trim().toUpperCase();
   const [runs, { sla }] = await Promise.all([
     getIssueRuns(issueKey),
     resolveIssuePerformanceSla(issueKey),
@@ -405,13 +470,13 @@ export async function orchestrateIntentFn(payload: {
   intent?: string;
   buildId?: string;
 }) {
-  const issueKey = (payload?.issueKey || 'GAME-142').trim().toUpperCase();
+  const issueKey = (payload?.issueKey || 'ENG-142').trim().toUpperCase();
   const result = await executeGpuRunForIssue({
     issueKey,
     buildId: payload?.buildId,
     intent:
       payload?.intent ||
-      `Uruchom weryfikację GPU dla ${issueKey}, zbierz screenshoty oraz metryki i oceń zgodność z SLA`,
+      `Run Cloud GPU verification for ${issueKey}, collect visual/compute artifacts, and evaluate Confluence SLA compliance`,
     originSurface: 'rovo',
     postComment: true,
   });
@@ -428,6 +493,7 @@ export async function orchestrateIntentFn(payload: {
     avgFps: result.run.avgFps,
     onePercentLowFps: result.run.onePercentLowFps,
     peakVramGb: result.run.peakVramGb,
+    estimatedCostUsd: result.run.estimatedCostUsd,
     summary: result.run.summary,
   };
 }
@@ -447,7 +513,7 @@ export async function runGpuActionFn(payload: {
  * Rovo Agent & Atlassian MCP Action: Get Latest GPU Report & Confluence SLA Context
  */
 export async function getReportActionFn(payload: { issueKey?: string }) {
-  const issueKey = (payload?.issueKey || 'GAME-142').trim().toUpperCase();
+  const issueKey = (payload?.issueKey || 'ENG-142').trim().toUpperCase();
   const [{ sla, sceneName, issueSummary }, runs, sprintSpendUsd] = await Promise.all([
     resolveIssuePerformanceSla(issueKey),
     getIssueRuns(issueKey),
@@ -465,7 +531,7 @@ export async function getReportActionFn(payload: { issueKey?: string }) {
 }
 
 /**
- * Rovo Agent & Atlassian MCP Action: Capture a Playtest Bug Sub-task into Jira
+ * Rovo Agent & Atlassian MCP Action: Capture a Defect Sub-task into Jira
  */
 export async function captureBugActionFn(payload: {
   issueKey?: string;
@@ -474,14 +540,14 @@ export async function captureBugActionFn(payload: {
   observedFps?: number;
   note?: string;
 }) {
-  const issueKey = (payload?.issueKey || 'GAME-142').trim().toUpperCase();
+  const issueKey = (payload?.issueKey || 'ENG-142').trim().toUpperCase();
   const { sceneName } = await resolveIssuePerformanceSla(issueKey);
   return createPlaytestBugInJira({
     issueKey,
-    buildId: payload?.buildId || 'build-142',
+    buildId: payload?.buildId || 'candidate/head',
     sceneName,
-    coordinates: payload?.coordinates || 'x:142.0, y:18.0, z:-89.2',
+    coordinates: payload?.coordinates || '00:04.2 (x:142.0, y:18.0, z:-89.2)',
     observedFps: Number(payload?.observedFps ?? 28),
-    note: payload?.note || 'Zgłoszono przez Rovo / MCP podczas weryfikacji GPU',
+    note: payload?.note || 'Regression filed via Rovo / Atlassian MCP from Cloud GPU evidence',
   });
 }

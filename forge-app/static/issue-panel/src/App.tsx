@@ -1,5 +1,8 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { invoke, view } from '@forge/bridge';
+
+type BillingMode = 'sandbox' | 'byoc' | 'managed';
+type WorkloadKind = '3d-scene-benchmark' | 'video-flythrough' | 'cuda-compute' | 'custom-gpu-script';
 
 interface PerformanceSla {
   sourceTitle: string;
@@ -9,11 +12,12 @@ interface PerformanceSla {
   minAvgFps: number;
   minOnePercentLowFps: number;
   maxVramGb: number;
+  maxP99LatencyMs?: number;
 }
 
 interface GpuExecutionPlan {
   intent: string;
-  workloadKind: '3d-scene-benchmark' | 'video-flythrough' | 'cuda-compute' | 'custom-gpu-script';
+  workloadKind: WorkloadKind;
   packaging: {
     sourceRef: string;
     detectedRuntime: string;
@@ -26,6 +30,15 @@ interface GpuExecutionPlan {
   deliveryTargets: string[];
   plannerEngine: 'vertex-gemini' | 'heuristic-agent';
   reasoningSteps: string[];
+  estimatedCostUsd?: number;
+  ttlSeconds?: number;
+}
+
+interface VideoTimelineEvent {
+  timeSec: number;
+  label: string;
+  frameTimeMs: number;
+  severity: 'nominal' | 'spike';
 }
 
 interface GeneratedArtifact {
@@ -33,32 +46,53 @@ interface GeneratedArtifact {
   title: string;
   description: string;
   mimeType: string;
+  filename?: string;
+  jiraAttachmentId?: string;
+  downloadUrl?: string;
+  sizeBytes?: number;
   metrics?: Record<string, string | number>;
 }
 
 interface GpuConfig {
   mode: 'sandbox' | 'gcp';
+  billingMode?: BillingMode;
   gcpProjectId: string;
   gcpZone: string;
   gpuType: 'nvidia-l4' | 'nvidia-tesla-t4';
   machineType: 'g2-standard-4' | 'n1-standard-4';
   runnerImage: string;
+  gcsBucket?: string;
   sprintBudgetUsd: number;
+  maxCostPerRunUsd?: number;
+  maxConcurrentVms?: number;
+  hardCapStop?: boolean;
+  requireApprovalForA100?: boolean;
+  artifactRetentionDays?: number;
   defaultTtlMinutes: number;
   hasServiceAccountSecret?: boolean;
   webtriggerUrl?: string;
   callbackSecret?: string;
 }
 
+interface ProjectSpendSummary {
+  projectKey: string;
+  runs: number;
+  spendUsd: number;
+}
+
 interface GpuBenchmarkRun {
   runId: string;
   issueKey: string;
+  projectKey?: string;
   buildId: string;
   sceneName: string;
   intent?: string;
   plan?: GpuExecutionPlan;
   artifacts?: GeneratedArtifact[];
   computeResults?: Record<string, string | number>;
+  videoEvents?: VideoTimelineEvent[];
+  consoleLines?: string[];
+  visualDiffPct?: number;
   mode: 'sandbox' | 'gcp';
   gpuModel: string;
   status: 'SHIP' | 'BLOCK' | 'RUNNING';
@@ -75,95 +109,53 @@ interface GpuBenchmarkRun {
   createdAt: string;
 }
 
-const INTENT_PRESETS: Array<{ label: string; intent: string; buildId: string }> = [
+const SCENARIO_PRESETS: Array<{ label: string; ref: string; intent: string; estCost: string }> = [
   {
-    label: '🎯 3D Screenshoty + 60 FPS SLA (build-142)',
-    buildId: 'build-142',
+    label: 'Visual diff · Pass',
+    ref: 'fix/water-ssr',
+    estCost: '~$0.011',
     intent:
-      'Zweryfikuj poprawkę shadera w build-142: zrób porównanie screenshotów Before/After, zmierz FPS oraz VRAM względem budżetu z Confluence i zaktualizuj Jira Workflow Gate oraz Bitbucket PR.',
+      'Compare branch fix/water-ssr against main on L4 GPU, generate pixel-aligned Before/After render diff, and verify 60 FPS SLA',
   },
   {
-    label: '💥 Regresja shadera (build-141 • BLOCK)',
-    buildId: 'build-141',
+    label: 'Shader regression · Block',
+    ref: 'build-141',
+    estCost: '~$0.011',
     intent:
-      'Sprawdź build-141 na scenie bagien, złap screenshoty błędów shadera i zablokuj przejście na Done oraz Merge w Bitbuckecie, jeśli FPS spadnie poniżej SLA.',
+      'Verify candidate build-141 on harbor_dock_pbr, capture visual render diff for NaN water shader artifacts, and enforce SLA gate',
   },
   {
-    label: '🎬 Nagraj 6s Wideo Przelotu Kamery',
-    buildId: 'build-142',
+    label: 'Sim video walkthrough',
+    ref: 'sim/amr-lidar',
+    estCost: '~$0.015',
     intent:
-      'Nagraj 6-sekundowy film przelotu kamery w 1080p60 (NVENC WebM) dla build-142, policz spadki klatek i podepnij nagranie oraz logi pod zadanie.',
+      'Run 8s headless AMR warehouse LiDAR simulation on sim/amr-lidar, record 1080p60 NVENC walkthrough video, and annotate frame-time spikes',
   },
   {
-    label: '🧮 Obliczenia CUDA / PyTorch (Latency & TFLOPS)',
-    buildId: 'build-142',
+    label: 'CUDA / vLLM latency',
+    ref: 'feat/awq-kernel',
+    estCost: '~$0.012',
     intent:
-      'Spakuj i uruchom skrypt obliczeniowy PyTorch CUDA w FP16 na karcie NVIDIA L4, oblicz throughput, opóźnienie p99 oraz TFLOPS i zwróć tabelę wyników.',
+      'Benchmark vLLM Llama-3-8B AWQ on Spot L4 for feat/awq-kernel, compute token throughput, p50-p99 decode latency, and Tensor Core TFLOPS',
   },
 ];
 
-function drawSwampScene(
-  ctx: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  isBroken: boolean,
-  phase: number,
-  camShift: number
-) {
-  const sky = ctx.createLinearGradient(0, 0, 0, h * 0.62);
-  sky.addColorStop(0, isBroken ? '#2a1026' : '#081b29');
-  sky.addColorStop(1, isBroken ? '#4c1d3d' : '#133a47');
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, w, h);
-
-  ctx.fillStyle = isBroken ? 'rgba(244, 63, 94, 0.35)' : 'rgba(52, 211, 153, 0.25)';
-  ctx.beginPath();
-  ctx.arc(w * 0.75 + camShift * 0.2, h * 0.24, 30, 0, Math.PI * 2);
-  ctx.fill();
-
-  for (let i = 0; i < 8; i++) {
-    const tx = (((i * 105 + camShift * 0.7) % (w + 80)) + (w + 80)) % (w + 80) - 40;
-    ctx.fillStyle = '#0b1922';
-    ctx.fillRect(tx, h * 0.2, 13, h * 0.42);
-    ctx.beginPath();
-    ctx.arc(tx + 6, h * 0.22, 26, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  if (isBroken) {
-    const tile = 18;
-    for (let y = Math.floor(h * 0.58); y < h; y += tile) {
-      for (let x = 0; x < w; x += tile) {
-        const odd = (Math.floor(x / tile) + Math.floor(y / tile)) % 2 === 0;
-        ctx.fillStyle = odd ? '#ff00dc' : '#14081c';
-        ctx.fillRect(x, y, tile, tile);
-      }
-    }
-  } else {
-    const water = ctx.createLinearGradient(0, h * 0.58, 0, h);
-    water.addColorStop(0, '#133b42');
-    water.addColorStop(1, '#07161b');
-    ctx.fillStyle = water;
-    ctx.fillRect(0, h * 0.58, w, h * 0.42);
-
-    ctx.strokeStyle = 'rgba(110, 231, 183, 0.22)';
-    for (let i = 1; i <= 5; i++) {
-      const yy = h * 0.58 + i * i * 2.8;
-      ctx.beginPath();
-      ctx.moveTo(0, yy);
-      ctx.lineTo(w, yy);
-      ctx.stroke();
-    }
-  }
-
-  const count = isBroken ? 85 : 24;
-  ctx.fillStyle = isBroken ? 'rgba(255, 90, 90, 0.75)' : 'rgba(209, 250, 229, 0.55)';
-  for (let p = 0; p < count; p++) {
-    const px = (((p * 73 + phase * 3 + camShift) % w) + w) % w;
-    const py = (p * 41 + phase * 5) % h;
-    ctx.fillRect(px, py, isBroken ? 4 : 1.5, isBroken ? 4 : 7);
-  }
-}
+const FRAMEGATE_YAML_SNIPPET = `# .framegate.yml (optional repo-level allowlist & container profile)
+version: 1
+gpu:
+  tier: nvidia-l4          # T4 | L4 (default) | A100 (requires lead approval)
+  ttlSeconds: 600          # Hard hypervisor auto-DELETE ceiling
+profiles:
+  render-diff:
+    image: ghcr.io/gtanczyk/framegate-vulkan-runner:4.3
+    command: framegate-vulkan-bench --frames 600 --ssim-baseline main
+    allowFlags: [--scene, --resolution, --ref]
+  sim-walkthrough:
+    image: ghcr.io/gtanczyk/framegate-sim-nvenc:2026.1
+    command: framegate-sim-record --duration 8s --nvenc
+  cuda-bench:
+    image: nvcr.io/nvidia/pytorch:24.10-py3
+    command: python3 bench_gpu_compute.py --dtype fp16 --requests 1024`;
 
 async function callBackend<T>(functionKey: string, payload?: Record<string, unknown>): Promise<T> {
   const res = await invoke<T>(functionKey, payload);
@@ -173,28 +165,137 @@ async function callBackend<T>(functionKey: string, payload?: Record<string, unkn
   return res as T;
 }
 
-function AdminConfigView() {
+function FrameGateMark() {
+  return (
+    <span className="fg-brand-mark" aria-hidden="true">
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+        <rect x="2" y="2" width="5" height="5" stroke="currentColor" strokeWidth="1.6" />
+        <rect x="9" y="2" width="5" height="5" fill="currentColor" />
+        <rect x="2" y="9" width="5" height="5" fill="currentColor" />
+        <rect x="9" y="9" width="5" height="5" stroke="currentColor" strokeWidth="1.6" />
+      </svg>
+    </span>
+  );
+}
+
+function DeveloperSetupGuide() {
+  return (
+    <div style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 14 }}>
+      <div className="fg-grid-2">
+        <div className="fg-panel" style={{ padding: 12 }}>
+          <div className="fg-row" style={{ marginBottom: 6 }}>
+            <strong style={{ fontSize: 12.5 }}>Mode A · Declarative .framegate.yml</strong>
+            <span className="fg-pill fg-pill-pass">Recommended · Secure</span>
+          </div>
+          <p style={{ margin: '0 0 8px', fontSize: 12, color: 'var(--text-secondary)' }}>
+            Natural language intents map strictly onto repository-approved container images and
+            whitelisted CLI flags — preventing arbitrary shell execution from issue comments.
+          </p>
+          <pre className="fg-console mono">{FRAMEGATE_YAML_SNIPPET}</pre>
+        </div>
+
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+          <div className="fg-panel" style={{ padding: 12 }}>
+            <div className="fg-row" style={{ marginBottom: 6 }}>
+              <strong style={{ fontSize: 12.5 }}>Mode B · Zero-Config Auto-Discovery</strong>
+              <span className="fg-pill">Day-0 Onboarding</span>
+            </div>
+            <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
+              If a repository has no <code className="mono">.framegate.yml</code>, the Packaging
+              Agent inspects the linked Jira Development branch / Bitbucket PR for{' '}
+              <code className="mono">Dockerfile.gpu</code>, <code className="mono">bench_*.py</code>
+              , or <code className="mono">project.godot</code> and selects a matching Spot image.
+            </p>
+          </div>
+
+          <div className="fg-panel" style={{ padding: 12 }}>
+            <strong style={{ fontSize: 12.5, display: 'block', marginBottom: 6 }}>
+              3-Step Atlassian Surface Wiring
+            </strong>
+            <ol
+              style={{
+                margin: 0,
+                paddingLeft: 18,
+                fontSize: 12,
+                color: 'var(--text-secondary)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 5,
+              }}
+            >
+              <li>
+                <strong>Confluence SLA Spec:</strong> Insert <code className="mono">/FrameGate GPU SLA</code>{' '}
+                on your engineering spec page and link it to the Jira issue (FPS, VRAM, or p99 ms).
+              </li>
+              <li>
+                <strong>Jira Workflow Gate:</strong> Add validator{' '}
+                <code className="mono">FrameGate GPU Quality Gate</code> on transition to{' '}
+                <em>Done / Ready for Release</em>.
+              </li>
+              <li>
+                <strong>Bitbucket Cloud PRs:</strong> Set{' '}
+                <code className="mono">FRAMEGATE_JIRA_WEBTRIGGER_URL</code> and{' '}
+                <code className="mono">FRAMEGATE_HMAC_SECRET</code> in Repository Variables to sync
+                PR Merge Checks.
+              </li>
+            </ol>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function AdminControlPlaneView() {
+  const [tab, setTab] = useState<'finops' | 'devsetup'>('finops');
   const [config, setConfig] = useState<GpuConfig | null>(null);
   const [saJson, setSaJson] = useState('');
   const [spend, setSpend] = useState(0);
+  const [fleet, setFleet] = useState<GpuBenchmarkRun[]>([]);
+  const [projectSpend, setProjectSpend] = useState<ProjectSpendSummary[]>([]);
   const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState('');
+  const [verifying, setVerifying] = useState(false);
+  const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
-    callBackend<{ config: GpuConfig; sprintSpendUsd: number }>('getAdminConfig').then((res) => {
+    callBackend<{
+      config: GpuConfig;
+      sprintSpendUsd: number;
+      recentFleetRuns?: GpuBenchmarkRun[];
+      projectSpend?: ProjectSpendSummary[];
+    }>('getAdminConfig').then((res) => {
       setConfig(res.config);
       setSpend(res.sprintSpendUsd);
+      setFleet(res.recentFleetRuns || []);
+      setProjectSpend(res.projectSpend || []);
     });
   }, []);
 
   if (!config) {
-    return <div className="fg-card">Ładowanie konfiguracji FrameGate GPU...</div>;
+    return (
+      <div className="fg-panel" style={{ padding: 16, color: 'var(--text-secondary)' }}>
+        Loading FrameGate Compute &amp; FinOps control plane...
+      </div>
+    );
   }
+
+  const billingMode: BillingMode =
+    config.billingMode || (config.mode === 'gcp' ? 'byoc' : 'sandbox');
+  const budgetCap = Math.max(1, config.sprintBudgetUsd || 150);
+  const spendPct = Math.min(100, (spend / budgetCap) * 100);
+
+  const selectBillingMode = (nextMode: BillingMode) => {
+    setConfig({
+      ...config,
+      billingMode: nextMode,
+      mode: nextMode === 'byoc' ? 'gcp' : 'sandbox',
+    });
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     setSaving(true);
-    setToast('');
+    setBanner(null);
     try {
       const res = await callBackend<{ config: GpuConfig }>('saveAdminConfig', {
         config,
@@ -202,143 +303,503 @@ function AdminConfigView() {
       });
       setConfig(res.config);
       setSaJson('');
-      setToast('Zapisano konfigurację w Forge KVS i zaszyfrowanym Secret Store.');
+      setBanner({
+        ok: true,
+        text: 'Saved Compute, FinOps guardrails, and encrypted credentials in Forge KVS.',
+      });
     } catch (err) {
-      setToast(`Błąd zapisu: ${(err as Error).message}`);
+      setBanner({ ok: false, text: (err as Error).message });
     } finally {
       setSaving(false);
     }
   };
 
+  const handleVerifyCloud = async () => {
+    setVerifying(true);
+    setBanner(null);
+    try {
+      const res = await callBackend<{ ok: boolean; message: string }>('verifyCloudConnection', {
+        gcpProjectId: config.gcpProjectId,
+        gcpZone: config.gcpZone,
+        gpuType: config.gpuType,
+        serviceAccountJson: saJson,
+      });
+      setBanner({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setBanner({ ok: false, text: (err as Error).message });
+    } finally {
+      setVerifying(false);
+    }
+  };
+
+  const handleResetSpend = async () => {
+    const res = await callBackend<{ sprintSpendUsd: number; projectSpend: ProjectSpendSummary[] }>(
+      'resetBillingCycle'
+    );
+    setSpend(res.sprintSpendUsd);
+    setProjectSpend(res.projectSpend || []);
+    setBanner({ ok: true, text: 'Workspace GPU billing cycle counter reset to $0.00.' });
+  };
+
+  const handleTerminateVm = async (run: GpuBenchmarkRun) => {
+    const res = await callBackend<{ recentFleetRuns?: GpuBenchmarkRun[] }>('stopGpuInstance', {
+      issueKey: run.issueKey,
+      runId: run.runId,
+    });
+    if (res.recentFleetRuns) {
+      setFleet(res.recentFleetRuns);
+    }
+  };
+
   return (
-    <form className="fg-shell" onSubmit={handleSave}>
-      <div className="fg-card">
-        <div className="fg-row" style={{ marginBottom: 12 }}>
-          <div>
-            <h3 style={{ margin: 0 }}>FrameGate — Konfiguracja Cloud GPU & Mostu Bitbucket</h3>
-            <div style={{ color: 'var(--fg-muted)', fontSize: 12 }}>
-              Tryb Demo Sandbox działa bez kluczy. Tryb Live GCP GPU używa Vertex AI Gemini + Compute Engine Spot GPU.
+    <div className="fg-root">
+      <div className="fg-panel">
+        <div className="fg-topbar">
+          <div className="fg-brand">
+            <FrameGateMark />
+            <div>
+              <div className="fg-title">FrameGate Compute, FinOps &amp; Resource Governance</div>
+              <div className="fg-subtitle">
+                BYOC Spot GPU orchestration · Hypervisor TTL auto-delete · Per-project cost caps
+              </div>
             </div>
           </div>
-          <span className="fg-badge fg-badge-run">
-            Zużycie sprintu: ${spend.toFixed(3)} / ${config.sprintBudgetUsd.toFixed(2)}
-          </span>
-        </div>
-
-        <div className="fg-grid-4" style={{ marginBottom: 12 }}>
-          <div>
-            <label className="fg-kpi-label">Tryb wykonania</label>
-            <select
-              className="fg-select"
-              value={config.mode}
-              onChange={(e) => setConfig({ ...config, mode: e.target.value as 'sandbox' | 'gcp' })}
-            >
-              <option value="sandbox">Demo Sandbox (Zero-Config)</option>
-              <option value="gcp">Live GCP Spot GPU + Vertex Gemini</option>
-            </select>
-          </div>
-          <div>
-            <label className="fg-kpi-label">GCP Project ID</label>
-            <input
-              className="fg-input"
-              placeholder="my-gamedev-gpu-proj"
-              value={config.gcpProjectId}
-              onChange={(e) => setConfig({ ...config, gcpProjectId: e.target.value })}
-            />
-          </div>
-          <div>
-            <label className="fg-kpi-label">Strefa GCP</label>
-            <input
-              className="fg-input"
-              value={config.gcpZone}
-              onChange={(e) => setConfig({ ...config, gcpZone: e.target.value })}
-            />
-          </div>
-          <div>
-            <label className="fg-kpi-label">Profil karty GPU</label>
-            <select
-              className="fg-select"
-              value={config.gpuType}
-              onChange={(e) => {
-                const gpuType = e.target.value as 'nvidia-l4' | 'nvidia-tesla-t4';
-                setConfig({
-                  ...config,
-                  gpuType,
-                  machineType: gpuType === 'nvidia-l4' ? 'g2-standard-4' : 'n1-standard-4',
-                });
-              }}
-            >
-              <option value="nvidia-l4">NVIDIA L4 (24 GB • g2-standard-4)</option>
-              <option value="nvidia-tesla-t4">NVIDIA Tesla T4 (16 GB • n1-standard-4)</option>
-            </select>
+          <div className="fg-cluster">
+            <span className="fg-pill mono">
+              Cycle Spend: ${spend.toFixed(3)} / ${budgetCap.toFixed(2)}
+            </span>
+            <span className={billingMode === 'byoc' ? 'fg-pill fg-pill-pass' : 'fg-pill fg-pill-accent'}>
+              {billingMode === 'byoc'
+                ? 'BYOC · Customer Cloud'
+                : billingMode === 'managed'
+                  ? 'Managed GPU Pool'
+                  : 'Evaluation Sandbox ($0)'}
+            </span>
           </div>
         </div>
 
-        <div className="fg-grid-4" style={{ marginBottom: 12 }}>
-          <div style={{ gridColumn: 'span 2' }}>
-            <label className="fg-kpi-label">Obraz kontenera Executor Agenta (Artifact Registry / GHCR)</label>
-            <input
-              className="fg-input"
-              value={config.runnerImage}
-              onChange={(e) => setConfig({ ...config, runnerImage: e.target.value })}
-            />
-          </div>
-          <div>
-            <label className="fg-kpi-label">Limit budżetu sprintu (USD)</label>
-            <input
-              type="number"
-              step="1"
-              className="fg-input"
-              value={config.sprintBudgetUsd}
-              onChange={(e) => setConfig({ ...config, sprintBudgetUsd: Number(e.target.value) })}
-            />
-          </div>
-          <div>
-            <label className="fg-kpi-label">Auto-Shutdown TTL (minuty)</label>
-            <input
-              type="number"
-              min="2"
-              max="120"
-              className="fg-input"
-              value={config.defaultTtlMinutes}
-              onChange={(e) => setConfig({ ...config, defaultTtlMinutes: Number(e.target.value) })}
-            />
-          </div>
-        </div>
-
-        <div style={{ marginBottom: 12 }}>
-          <label className="fg-kpi-label">
-            Klucz GCP Service Account JSON (`@forge/kvs` Secret Store — status:{' '}
-            <strong>{config.hasServiceAccountSecret ? 'SKONFIGUROWANY' : 'BRAK'}</strong>)
-          </label>
-          <textarea
-            rows={3}
-            className="fg-textarea"
-            placeholder="Wklej zawartość pliku service-account.json, aby zaktualizować sekret..."
-            value={saJson}
-            onChange={(e) => setSaJson(e.target.value)}
-          />
-        </div>
-
-        <div className="fg-grid-4" style={{ marginBottom: 12 }}>
-          <div style={{ gridColumn: 'span 2' }}>
-            <label className="fg-kpi-label">Forge Webtrigger URL (dla GCP VM oraz aplikacji Bitbucket PR Gate)</label>
-            <input className="fg-input" readOnly value={config.webtriggerUrl || ''} />
-          </div>
-          <div style={{ gridColumn: 'span 2' }}>
-            <label className="fg-kpi-label">Współdzielony sekret HMAC (skopiuj do ustawień FrameGate w Bitbuckecie)</label>
-            <input className="fg-input" readOnly value={config.callbackSecret || ''} />
-          </div>
-        </div>
-
-        <div className="fg-row">
-          <button type="submit" className="fg-btn fg-btn-primary" disabled={saving}>
-            {saving ? 'Zapisywanie...' : 'Zapisz ustawienia FrameGate'}
+        <div className="fg-tabs">
+          <button
+            type="button"
+            className={`fg-tab ${tab === 'finops' ? 'fg-tab-active' : ''}`}
+            onClick={() => setTab('finops')}
+          >
+            Compute, Billing &amp; Guardrails
           </button>
-          {toast && <span style={{ color: 'var(--fg-muted)' }}>{toast}</span>}
+          <button
+            type="button"
+            className={`fg-tab ${tab === 'devsetup' ? 'fg-tab-active' : ''}`}
+            onClick={() => setTab('devsetup')}
+          >
+            Developer &amp; Repo Setup (.framegate.yml)
+          </button>
         </div>
+
+        {banner && (
+          <div
+            style={{
+              margin: '12px 14px 0',
+              padding: '8px 12px',
+              borderRadius: 6,
+              fontSize: 12,
+              border: `1px solid ${banner.ok ? 'var(--pass-border)' : 'var(--fail-border)'}`,
+              background: banner.ok ? 'var(--pass-bg)' : 'var(--fail-bg)',
+              color: banner.ok ? 'var(--pass-fg)' : 'var(--fail-fg)',
+            }}
+          >
+            {banner.text}
+          </div>
+        )}
+
+        {tab === 'devsetup' ? (
+          <DeveloperSetupGuide />
+        ) : (
+          <form
+            onSubmit={handleSave}
+            style={{ padding: 14, display: 'flex', flexDirection: 'column', gap: 14 }}
+          >
+            {/* 1. Billing & Compute Model */}
+            <div>
+              <div className="fg-field-label" style={{ marginBottom: 6 }}>
+                1. Compute &amp; Billing Architecture
+              </div>
+              <div className="fg-grid-3">
+                <button
+                  type="button"
+                  className={`fg-mode-card ${billingMode === 'byoc' ? 'fg-mode-card-active' : ''}`}
+                  onClick={() => selectBillingMode('byoc')}
+                >
+                  <div className="fg-row" style={{ width: '100%' }}>
+                    <strong style={{ fontSize: 12.5 }}>BYOC · Customer Cloud</strong>
+                    <span className="fg-pill fg-pill-pass">0% Markup</span>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                    Spawns Spot L4/T4 VMs in your own GCP account (~$0.24/hr). Source code &amp;
+                    renders stay inside your VPC and GCS bucket.
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`fg-mode-card ${billingMode === 'sandbox' ? 'fg-mode-card-active' : ''}`}
+                  onClick={() => selectBillingMode('sandbox')}
+                >
+                  <div className="fg-row" style={{ width: '100%' }}>
+                    <strong style={{ fontSize: 12.5 }}>Evaluation Sandbox</strong>
+                    <span className="fg-pill">$0.00 / mo</span>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                    Zero cloud credentials required. Executes deterministic polymorphic render,
+                    simulation video, and CUDA benchmarks for Day-0 evaluation.
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  className={`fg-mode-card ${billingMode === 'managed' ? 'fg-mode-card-active' : ''}`}
+                  onClick={() => selectBillingMode('managed')}
+                >
+                  <div className="fg-row" style={{ width: '100%' }}>
+                    <strong style={{ fontSize: 12.5 }}>Managed GPU Credits</strong>
+                    <span className="fg-pill">Prepaid Pool</span>
+                  </div>
+                  <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                    For teams without cloud GPU quotas. Consumes prepaid Spot GPU minutes governed
+                    by workspace hard caps below.
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* 2. FinOps Budget & Zero-Zombie Resource Guardrails */}
+            <div className="fg-grid-2">
+              <div className="fg-panel" style={{ padding: 12 }}>
+                <div className="fg-row" style={{ marginBottom: 8 }}>
+                  <strong style={{ fontSize: 12.5 }}>FinOps Cycle Budget &amp; Cost Caps</strong>
+                  <span className="fg-pill fg-pill-pass mono">Spot ~71% savings</span>
+                </div>
+
+                <div style={{ marginBottom: 10 }}>
+                  <div className="fg-row" style={{ fontSize: 11.5, marginBottom: 4 }}>
+                    <span style={{ color: 'var(--text-secondary)' }}>Current Cycle GPU Spend</span>
+                    <span className="mono">
+                      ${spend.toFixed(3)} / ${budgetCap.toFixed(2)} ({spendPct.toFixed(1)}%)
+                    </span>
+                  </div>
+                  <div className="fg-progress-track">
+                    <div
+                      className="fg-progress-fill"
+                      style={{
+                        width: `${spendPct}%`,
+                        background: spendPct >= 90 ? 'var(--fail-fg)' : 'var(--accent)',
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="fg-grid-2" style={{ marginBottom: 8 }}>
+                  <div>
+                    <label className="fg-field-label">Cycle Budget Cap (USD)</label>
+                    <input
+                      type="number"
+                      min={5}
+                      step={5}
+                      className="fg-input mono"
+                      value={config.sprintBudgetUsd}
+                      onChange={(e) =>
+                        setConfig({ ...config, sprintBudgetUsd: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="fg-field-label">Max Cost Per Run (USD)</label>
+                    <input
+                      type="number"
+                      min={0.05}
+                      step={0.05}
+                      className="fg-input mono"
+                      value={config.maxCostPerRunUsd ?? 0.35}
+                      onChange={(e) =>
+                        setConfig({ ...config, maxCostPerRunUsd: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                </div>
+
+                <div className="fg-row" style={{ marginTop: 6 }}>
+                  <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={config.hardCapStop !== false}
+                      onChange={(e) => setConfig({ ...config, hardCapStop: e.target.checked })}
+                    />
+                    Hard Cap: Block new VM launches at 100% budget
+                  </label>
+                  <button
+                    type="button"
+                    className="fg-btn fg-btn-ghost"
+                    onClick={handleResetSpend}
+                  >
+                    Reset Cycle
+                  </button>
+                </div>
+
+                {projectSpend.length > 0 && (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="fg-field-label">Spend Breakdown by Jira Project</div>
+                    <table className="fg-table">
+                      <thead>
+                        <tr>
+                          <th>Project</th>
+                          <th>Runs</th>
+                          <th>Spot Spend</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {projectSpend.map((ps) => (
+                          <tr key={ps.projectKey}>
+                            <td className="mono">{ps.projectKey}</td>
+                            <td className="mono">{ps.runs}</td>
+                            <td className="mono">${ps.spendUsd.toFixed(3)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+
+              <div className="fg-panel" style={{ padding: 12 }}>
+                <div className="fg-row" style={{ marginBottom: 8 }}>
+                  <strong style={{ fontSize: 12.5 }}>Zero-Zombie Hardware Guardrails</strong>
+                  <span className="fg-pill mono">maxRunDuration: DELETE</span>
+                </div>
+
+                <div className="fg-grid-2" style={{ marginBottom: 8 }}>
+                  <div>
+                    <label className="fg-field-label">Hard VM TTL (Minutes)</label>
+                    <input
+                      type="number"
+                      min={2}
+                      max={60}
+                      className="fg-input mono"
+                      value={config.defaultTtlMinutes}
+                      onChange={(e) =>
+                        setConfig({ ...config, defaultTtlMinutes: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="fg-field-label">Max Concurrent Spot GPUs</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={32}
+                      className="fg-input mono"
+                      value={config.maxConcurrentVms ?? 4}
+                      onChange={(e) =>
+                        setConfig({ ...config, maxConcurrentVms: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                  <div>
+                    <label className="fg-field-label">Default GPU Hardware Tier</label>
+                    <select
+                      className="fg-select"
+                      value={config.gpuType}
+                      onChange={(e) =>
+                        setConfig({
+                          ...config,
+                          gpuType: e.target.value as 'nvidia-l4' | 'nvidia-tesla-t4',
+                          machineType:
+                            e.target.value === 'nvidia-l4' ? 'g2-standard-4' : 'n1-standard-4',
+                        })
+                      }
+                    >
+                      <option value="nvidia-l4">NVIDIA L4 · 24 GB VRAM (~$0.24/hr Spot)</option>
+                      <option value="nvidia-tesla-t4">NVIDIA T4 · 16 GB VRAM (~$0.11/hr Spot)</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="fg-field-label">Artifact Retention (Days)</label>
+                    <input
+                      type="number"
+                      min={1}
+                      max={90}
+                      className="fg-input mono"
+                      value={config.artifactRetentionDays ?? 14}
+                      onChange={(e) =>
+                        setConfig({ ...config, artifactRetentionDays: Number(e.target.value) })
+                      }
+                    />
+                  </div>
+                </div>
+
+                <label style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={config.requireApprovalForA100 !== false}
+                    onChange={(e) =>
+                      setConfig({ ...config, requireApprovalForA100: e.target.checked })
+                    }
+                  />
+                  Require Engineering Lead approval for A100 / multi-GPU profiles
+                </label>
+              </div>
+            </div>
+
+            {/* 3. BYOC Cloud Credentials & Bitbucket HMAC Bridge */}
+            <div className="fg-panel" style={{ padding: 12 }}>
+              <div className="fg-row" style={{ marginBottom: 8 }}>
+                <strong style={{ fontSize: 12.5 }}>
+                  BYOC Cloud Target &amp; Bitbucket HMAC Bridge
+                </strong>
+                <span className="fg-pill mono">
+                  GCP Secret: {config.hasServiceAccountSecret ? 'Stored (Encrypted)' : 'Not Set'}
+                </span>
+              </div>
+
+              <div className="fg-grid-3" style={{ marginBottom: 8 }}>
+                <div>
+                  <label className="fg-field-label">GCP Project ID</label>
+                  <input
+                    className="fg-input mono"
+                    placeholder="eng-gpu-verify-prod"
+                    value={config.gcpProjectId}
+                    onChange={(e) => setConfig({ ...config, gcpProjectId: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="fg-field-label">Compute Zone</label>
+                  <input
+                    className="fg-input mono"
+                    placeholder="us-central1-a"
+                    value={config.gcpZone}
+                    onChange={(e) => setConfig({ ...config, gcpZone: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="fg-field-label">GCS Artifact Lifecycle Bucket</label>
+                  <input
+                    className="fg-input mono"
+                    placeholder="gs://framegate-ephemeral-artifacts"
+                    value={config.gcsBucket || ''}
+                    onChange={(e) => setConfig({ ...config, gcsBucket: e.target.value })}
+                  />
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 8 }}>
+                <label className="fg-field-label">
+                  GCP Service Account JSON (Write-only · Stored via Forge kvs.setSecret)
+                </label>
+                <textarea
+                  rows={2}
+                  className="fg-textarea mono"
+                  placeholder='{"type":"service_account","project_id":"...","client_email":"..."}'
+                  value={saJson}
+                  onChange={(e) => setSaJson(e.target.value)}
+                />
+              </div>
+
+              <div className="fg-grid-2" style={{ marginBottom: 10 }}>
+                <div>
+                  <label className="fg-field-label">
+                    FRAMEGATE_JIRA_WEBTRIGGER_URL (Bitbucket Repo Variable)
+                  </label>
+                  <input className="fg-input mono" readOnly value={config.webtriggerUrl || ''} />
+                </div>
+                <div>
+                  <label className="fg-field-label">
+                    FRAMEGATE_HMAC_SECRET (Shared Callback &amp; PR Check Secret)
+                  </label>
+                  <input className="fg-input mono" readOnly value={config.callbackSecret || ''} />
+                </div>
+              </div>
+
+              <div className="fg-cluster">
+                <button type="submit" className="fg-btn fg-btn-primary" disabled={saving}>
+                  {saving ? 'Saving Policy...' : 'Save Compute & FinOps Policy'}
+                </button>
+                <button
+                  type="button"
+                  className="fg-btn"
+                  disabled={verifying}
+                  onClick={handleVerifyCloud}
+                >
+                  {verifying ? 'Checking IAM...' : 'Verify IAM & GPU Quota'}
+                </button>
+              </div>
+            </div>
+
+            {/* 4. Live Ephemeral Spot GPU Fleet */}
+            <div className="fg-panel">
+              <div className="fg-topbar">
+                <strong style={{ fontSize: 12.5 }}>Recent Ephemeral Spot GPU Fleet</strong>
+                <span className="fg-subtitle">
+                  Every VM boots with hypervisor maxRunDuration + autoDelete scratch disk
+                </span>
+              </div>
+              {fleet.length === 0 ? (
+                <div style={{ padding: 14, fontSize: 12, color: 'var(--text-muted)' }}>
+                  No ephemeral GPU instances spawned in this cycle yet.
+                </div>
+              ) : (
+                <table className="fg-table">
+                  <thead>
+                    <tr>
+                      <th>Instance</th>
+                      <th>Issue / Ref</th>
+                      <th>Hardware</th>
+                      <th>Duration &amp; Cost</th>
+                      <th>Lifecycle</th>
+                      <th>Action</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {fleet.slice(0, 8).map((item) => (
+                      <tr key={item.runId}>
+                        <td className="mono">{item.vmInstanceName || item.runId}</td>
+                        <td className="mono">
+                          {item.issueKey} · {item.buildId}
+                        </td>
+                        <td>{item.gpuModel}</td>
+                        <td className="mono">
+                          {item.durationSec}s · ${item.estimatedCostUsd.toFixed(3)}
+                        </td>
+                        <td>
+                          <span
+                            className={
+                              item.vmTerminated ? 'fg-pill fg-pill-pass' : 'fg-pill fg-pill-warn'
+                            }
+                          >
+                            {item.vmTerminated ? 'AUTO-DELETED' : 'RUNNING'}
+                          </span>
+                        </td>
+                        <td>
+                          {!item.vmTerminated ? (
+                            <button
+                              type="button"
+                              className="fg-btn fg-btn-danger"
+                              style={{ padding: '3px 8px', fontSize: 11 }}
+                              onClick={() => handleTerminateVm(item)}
+                            >
+                              Force Terminate
+                            </button>
+                          ) : (
+                            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Reclaimed</span>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </form>
+        )}
       </div>
-    </form>
+    </div>
   );
 }
 
@@ -346,28 +807,30 @@ function ConfluenceMacroView() {
   const [data, setData] = useState<{
     pageTitle: string;
     issueKey: string;
+    issueSummary: string;
     sceneName: string;
     sla: PerformanceSla;
-    mode: string;
     runs: GpuBenchmarkRun[];
   } | null>(null);
-  const [issueOverride, setIssueOverride] = useState('');
-  const [intentInput, setIntentInput] = useState(
-    'Zweryfikuj build-142 względem progów SLA z tej strony Confluence i zbierz screenshoty oraz telemetrię GPU'
-  );
-  const [running, setRunning] = useState(false);
+  const [issueInput, setIssueInput] = useState('');
+  const [busy, setBusy] = useState(false);
 
   const loadMacro = async (override?: string) => {
-    const res = await callBackend<{
-      pageTitle: string;
-      issueKey: string;
-      sceneName: string;
-      sla: PerformanceSla;
-      mode: string;
-      runs: GpuBenchmarkRun[];
-    }>('getConfluenceMacroData', override ? { issueKeyOverride: override } : {});
-    setData(res);
-    if (!issueOverride) setIssueOverride(res.issueKey);
+    setBusy(true);
+    try {
+      const res = await callBackend<{
+        pageTitle: string;
+        issueKey: string;
+        issueSummary: string;
+        sceneName: string;
+        sla: PerformanceSla;
+        runs: GpuBenchmarkRun[];
+      }>('getConfluenceMacroData', override ? { issueKeyOverride: override } : {});
+      setData(res);
+      setIssueInput(res.issueKey);
+    } finally {
+      setBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -375,100 +838,109 @@ function ConfluenceMacroView() {
   }, []);
 
   if (!data) {
-    return <div className="fg-card">Ładowanie makra FrameGate Live GPU Gate z kontekstu Confluence...</div>;
+    return (
+      <div className="fg-panel" style={{ padding: 14, color: 'var(--text-secondary)' }}>
+        Loading Confluence GPU SLA gate...
+      </div>
+    );
   }
 
   const latest = data.runs[0];
 
-  const handleMacroRun = async () => {
-    setRunning(true);
+  const handleTrigger = async () => {
+    setBusy(true);
     try {
-      const res = await callBackend<{ runs: GpuBenchmarkRun[] }>('triggerGpuRun', {
-        issueKey: issueOverride || data.issueKey,
-        intent: intentInput,
+      await callBackend('triggerGpuRun', {
+        issueKey: issueInput || data.issueKey,
         originSurface: 'confluence',
+        intent: `Verify ${issueInput || data.issueKey} against Confluence SLA "${data.pageTitle}" on Spot L4 GPU`,
       });
-      setData({ ...data, issueKey: issueOverride || data.issueKey, runs: res.runs });
+      await loadMacro(issueInput || data.issueKey);
     } finally {
-      setRunning(false);
+      setBusy(false);
     }
   };
 
   return (
-    <div className="fg-shell">
-      <div className="fg-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div className="fg-row">
+    <div className="fg-panel">
+      <div className="fg-topbar">
+        <div className="fg-brand">
+          <FrameGateMark />
           <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <strong>FrameGate Live GPU Gate • {data.issueKey}</strong>
-              <span className="fg-badge fg-badge-run">{data.sceneName}</span>
-              {latest && (
-                <span
-                  className={`fg-badge ${
-                    latest.status === 'SHIP' ? 'fg-badge-ship' : 'fg-badge-block'
-                  }`}
-                >
-                  {latest.status === 'SHIP' ? 'SLA SPEŁNIONE (SHIP)' : 'NARUSZENIE SLA (BLOCK)'}
-                </span>
-              )}
+            <div className="fg-title">FrameGate Live GPU Quality SLA</div>
+            <div className="fg-subtitle">
+              Parsed from Confluence spec &ldquo;{data.pageTitle}&rdquo; · Linked Jira:{' '}
+              <span className="mono">{data.issueKey}</span>
             </div>
-            <div style={{ fontSize: 12, color: 'var(--fg-muted)', marginTop: 4 }}>
-              Wykryty budżet na stronie <em>{data.pageTitle}</em>: min. <strong>{data.sla.minAvgFps} FPS</strong> • 1% low{' '}
-              <strong>{data.sla.minOnePercentLowFps} FPS</strong> • max VRAM <strong>{data.sla.maxVramGb} GB</strong>
-            </div>
-          </div>
-          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
-            <input
-              className="fg-input"
-              style={{ width: 110 }}
-              value={issueOverride}
-              onChange={(e) => setIssueOverride(e.target.value.toUpperCase())}
-              placeholder="GAME-142"
-            />
-            <button className="fg-btn" onClick={() => loadMacro(issueOverride)}>
-              Odśwież
-            </button>
           </div>
         </div>
-
-        {latest && (
-          <div className="fg-grid-4">
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">Ostatni Build / Źródło</div>
-              <div className="fg-kpi-value">{latest.buildId}</div>
-            </div>
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">Średnie FPS</div>
-              <div
-                className="fg-kpi-value"
-                style={{ color: latest.status === 'SHIP' ? '#22c55e' : '#f87171' }}
-              >
-                {latest.avgFps.toFixed(1)} FPS
-              </div>
-            </div>
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">Szczytowe VRAM</div>
-              <div className="fg-kpi-value">{latest.peakVramGb.toFixed(1)} GB</div>
-            </div>
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">Zebrane artefakty</div>
-              <div className="fg-kpi-value" style={{ fontSize: 13 }}>
-                {(latest.artifacts || []).map((a) => a.kind).join(', ') || 'telemetry'}
-              </div>
-            </div>
-          </div>
+        {!latest ? (
+          <span className="fg-pill">UNVERIFIED</span>
+        ) : latest.status === 'SHIP' ? (
+          <span className="fg-pill fg-pill-pass">
+            <span className="fg-dot" /> SHIP · SLA VERIFIED
+          </span>
+        ) : (
+          <span className="fg-pill fg-pill-fail">
+            <span className="fg-dot" /> BLOCKED · SLA VIOLATION
+          </span>
         )}
+      </div>
 
+      <div className="fg-metrics-strip">
+        <div className="fg-metric-cell">
+          <div className="fg-metric-label">Min Avg Frame Rate</div>
+          <div className="fg-metric-value mono">&ge; {data.sla.minAvgFps} FPS</div>
+          <div className="fg-metric-sub">{data.sla.resolution}</div>
+        </div>
+        <div className="fg-metric-cell">
+          <div className="fg-metric-label">Min 1% Low</div>
+          <div className="fg-metric-value mono">&ge; {data.sla.minOnePercentLowFps} FPS</div>
+          <div className="fg-metric-sub">Frame-time stability</div>
+        </div>
+        <div className="fg-metric-cell">
+          <div className="fg-metric-label">Max Decode Latency (p99)</div>
+          <div className="fg-metric-value mono">&le; {data.sla.maxP99LatencyMs ?? 45} ms</div>
+          <div className="fg-metric-sub">CUDA / inference workloads</div>
+        </div>
+        <div className="fg-metric-cell">
+          <div className="fg-metric-label">Max GPU Memory</div>
+          <div className="fg-metric-value mono">&le; {data.sla.maxVramGb.toFixed(1)} GB</div>
+          <div className="fg-metric-sub">{data.sla.targetGpu}</div>
+        </div>
+      </div>
+
+      <div className="fg-footer">
+        <div style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+          {latest
+            ? latest.summary
+            : `No Cloud GPU verification has been executed for ${data.issueKey} yet.`}
+        </div>
         <div className="fg-row">
-          <input
-            className="fg-input"
-            style={{ flex: 1, minWidth: 220 }}
-            value={intentInput}
-            onChange={(e) => setIntentInput(e.target.value)}
-            placeholder="Wpisz polecenie w języku naturalnym dla Agenta GPU..."
-          />
-          <button className="fg-btn fg-btn-primary" onClick={handleMacroRun} disabled={running}>
-            {running ? 'Wykonywanie...' : '🤖 Zleć Agentowi GPU'}
+          <div className="fg-cluster">
+            <input
+              className="fg-input mono"
+              style={{ width: 120, padding: '5px 8px' }}
+              value={issueInput}
+              onChange={(e) => setIssueInput(e.target.value.toUpperCase())}
+              placeholder="ENG-142"
+            />
+            <button
+              type="button"
+              className="fg-btn"
+              disabled={busy}
+              onClick={() => loadMacro(issueInput)}
+            >
+              Sync Issue
+            </button>
+          </div>
+          <button
+            type="button"
+            className="fg-btn fg-btn-primary"
+            disabled={busy}
+            onClick={handleTrigger}
+          >
+            {busy ? 'Running Spot GPU...' : 'Verify on Spot GPU'}
           </button>
         </div>
       </div>
@@ -480,27 +952,38 @@ export function App() {
   const [moduleKey, setModuleKey] = useState<string>('framegate-issue-panel');
   const [loading, setLoading] = useState(true);
   const [running, setRunning] = useState(false);
-  const [activeTab, setActiveTab] = useState<'bench' | 'artifacts' | 'live'>('bench');
-  const [issueKey, setIssueKey] = useState('GAME-142');
-  const [sceneName, setSceneName] = useState('Mroczne Bagna');
+  const [issueKey, setIssueKey] = useState('ENG-142');
+  const [sceneName, setSceneName] = useState('harbor_dock_pbr');
   const [sla, setSla] = useState<PerformanceSla | null>(null);
   const [config, setConfig] = useState<GpuConfig | null>(null);
+  const [sprintSpendUsd, setSprintSpendUsd] = useState(0);
   const [runs, setRuns] = useState<GpuBenchmarkRun[]>([]);
   const [selectedRunId, setSelectedRunId] = useState<string>('');
-  const [buildInput, setBuildInput] = useState('build-142');
-  const [intentText, setIntentText] = useState(INTENT_PRESETS[0].intent);
-  const [previewPlan, setPreviewPlan] = useState<GpuExecutionPlan | null>(null);
-  const [showPlanDrawer, setShowPlanDrawer] = useState(false);
-  const [splitPct, setSplitPct] = useState(50);
-  const [camOffset, setCamOffset] = useState(0);
-  const [bugNote, setBugNote] = useState('Błąd kompilacji shadera odbić wody / spadek poniżej 60 FPS');
-  const [statusMsg, setStatusMsg] = useState('');
 
-  const compCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const fpsCanvasRef = useRef<HTMLCanvasElement | null>(null);
-  const liveCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const [intentText, setIntentText] = useState(SCENARIO_PRESETS[0].intent);
+  const [refInput, setRefInput] = useState(SCENARIO_PRESETS[0].ref);
+  const [previewPlan, setPreviewPlan] = useState<GpuExecutionPlan | null>(null);
+  const [openDrawer, setOpenDrawer] = useState<'none' | 'plan' | 'setup' | 'defect'>('none');
+
+  // Polymorphic interactive controls
+  const [splitPct, setSplitPct] = useState(52);
+  const [videoTimeSec, setVideoTimeSec] = useState(4.2);
+  const [videoPlaying, setVideoPlaying] = useState(false);
+
+  // Defect sub-task form
+  const [defectCoords, setDefectCoords] = useState('00:04.2 · sector-b2');
+  const [defectNote, setDefectNote] = useState(
+    'NaN specular water shader / frame-time spike exceeding Confluence SLA'
+  );
+  const [statusNotice, setStatusNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
   useEffect(() => {
+    try {
+      view.theme.enable();
+    } catch {
+      // ignore outside Atlassian host frame
+    }
+
     (async () => {
       try {
         const ctx = await view.getContext();
@@ -514,564 +997,862 @@ export function App() {
           setLoading(false);
           return;
         }
+
         const data = await callBackend<{
           issueKey: string;
           sceneName: string;
           sla: PerformanceSla;
           config: GpuConfig;
+          sprintSpendUsd: number;
           runs: GpuBenchmarkRun[];
         }>('getIssueDashboard', {});
         setIssueKey(data.issueKey);
         setSceneName(data.sceneName);
         setSla(data.sla);
         setConfig(data.config);
-        setRuns(data.runs);
-        if (data.runs[0]) {
+        setSprintSpendUsd(data.sprintSpendUsd || 0);
+        setRuns(data.runs || []);
+        if (data.runs?.[0]) {
           setSelectedRunId(data.runs[0].runId);
-          setBuildInput(data.runs[0].buildId);
-          if (data.runs[0].intent) {
-            setIntentText(data.runs[0].intent);
-          }
         }
       } catch (err) {
-        setStatusMsg(`Tryb podglądu lokalnego (${(err as Error).message})`);
+        setStatusNotice({ ok: false, text: (err as Error).message });
       } finally {
         setLoading(false);
       }
     })();
   }, []);
 
-  const currentRun = runs.find((r) => r.runId === selectedRunId) || runs[0];
-  const displayedPlan = previewPlan || currentRun?.plan || null;
-
+  // Video walkthrough playback timer
   useEffect(() => {
-    const canvas = compCanvasRef.current;
-    if (!canvas || activeTab !== 'bench') return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const w = canvas.width;
-    const h = canvas.height;
-    const sx = Math.floor((w * splitPct) / 100);
+    if (!videoPlaying) return;
+    const id = window.setInterval(() => {
+      setVideoTimeSec((prev) => {
+        const next = Number((prev + 0.2).toFixed(1));
+        return next > 8.0 ? 0.0 : next;
+      });
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [videoPlaying]);
 
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(0, 0, sx, h);
-    ctx.clip();
-    drawSwampScene(ctx, w, h, true, 12, 0);
-    ctx.restore();
-
-    ctx.save();
-    ctx.beginPath();
-    ctx.rect(sx, 0, w - sx, h);
-    ctx.clip();
-    drawSwampScene(ctx, w, h, currentRun?.status === 'BLOCK', 12, 0);
-    ctx.restore();
-
-    ctx.strokeStyle = '#ffffff';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(sx, 0);
-    ctx.lineTo(sx, h);
-    ctx.stroke();
-
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
-    ctx.fillRect(8, 8, 225, 24);
-    ctx.fillStyle = '#fca5a5';
-    ctx.font = 'bold 11px monospace';
-    ctx.fillText('REFERENCJA REGRESJI (build-141)', 14, 24);
-
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.84)';
-    ctx.fillRect(w - 235, 8, 227, 24);
-    ctx.fillStyle = currentRun?.status === 'BLOCK' ? '#fca5a5' : '#86efac';
-    ctx.fillText(
-      `${(currentRun?.buildId || 'build-142').toUpperCase()} • ${currentRun?.avgFps?.toFixed(0) || 78} FPS`,
-      w - 226,
-      24
+  if (loading) {
+    return (
+      <div className="fg-panel" style={{ padding: 16, color: 'var(--text-secondary)' }}>
+        Initializing FrameGate Cloud GPU Agent...
+      </div>
     );
-  }, [splitPct, currentRun, activeTab]);
-
-  useEffect(() => {
-    const canvas = fpsCanvasRef.current;
-    if (!canvas || !currentRun || !sla || activeTab !== 'bench') return;
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-    const w = canvas.width;
-    const h = canvas.height;
-    ctx.clearRect(0, 0, w, h);
-
-    const padL = 40;
-    const padR = 14;
-    const padT = 12;
-    const padB = 18;
-    const cw = w - padL - padR;
-    const ch = h - padT - padB;
-    const maxVal = Math.max(100, sla.minAvgFps + 20);
-
-    const ySla = padT + ch * (1 - sla.minAvgFps / maxVal);
-    ctx.save();
-    ctx.setLineDash([5, 5]);
-    ctx.strokeStyle = '#f59e0b';
-    ctx.beginPath();
-    ctx.moveTo(padL, ySla);
-    ctx.lineTo(w - padR, ySla);
-    ctx.stroke();
-    ctx.restore();
-
-    ctx.fillStyle = '#f59e0b';
-    ctx.font = '11px monospace';
-    ctx.fillText(`${sla.minAvgFps}`, 6, ySla + 4);
-
-    const pts =
-      currentRun.fpsSeries.length > 1
-        ? currentRun.fpsSeries
-        : [currentRun.avgFps, currentRun.avgFps];
-    const color = currentRun.status === 'SHIP' ? '#22c55e' : '#ef4444';
-    ctx.strokeStyle = color;
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    pts.forEach((v, idx) => {
-      const x = padL + (idx / (pts.length - 1)) * cw;
-      const y = padT + ch * (1 - v / maxVal);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-  }, [currentRun, sla, activeTab]);
-
-  useEffect(() => {
-    if (activeTab !== 'live') return;
-    let animId = 0;
-    let tick = 0;
-    const renderLoop = () => {
-      const canvas = liveCanvasRef.current;
-      if (canvas) {
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          tick += 0.35;
-          const isBroken = currentRun?.status === 'BLOCK';
-          drawSwampScene(ctx, canvas.width, canvas.height, Boolean(isBroken), tick, camOffset);
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
-          ctx.fillRect(10, 10, 325, 44);
-          ctx.fillStyle = '#f1f5f9';
-          ctx.font = '11px monospace';
-          ctx.fillText(
-            `GPU Stream (${config?.mode === 'gcp' ? 'GCP Live' : 'Sandbox'}) • ${currentRun?.buildId || buildInput}`,
-            18,
-            28
-          );
-          ctx.fillStyle = '#94a3b8';
-          ctx.fillText(`Pos: x:${(142 + camOffset * 0.2).toFixed(1)}, y:18.0, z:-89.2`, 18, 45);
-        }
-      }
-      animId = requestAnimationFrame(renderLoop);
-    };
-    animId = requestAnimationFrame(renderLoop);
-    return () => cancelAnimationFrame(animId);
-  }, [activeTab, camOffset, currentRun, config, buildInput]);
+  }
 
   if (moduleKey === 'framegate-admin-page') {
-    return <AdminConfigView />;
+    return <AdminControlPlaneView />;
   }
 
   if (moduleKey === 'framegate-confluence-macro') {
     return <ConfluenceMacroView />;
   }
 
-  if (loading) {
-    return <div className="fg-card">Ładowanie kontekstu Jiry, progów SLA z Confluence i Agenta GPU...</div>;
-  }
+  const currentRun = runs.find((r) => r.runId === selectedRunId) || runs[0] || null;
+  const activePlan = previewPlan || currentRun?.plan || null;
+  const currentWorkload: WorkloadKind = currentRun?.plan?.workloadKind || '3d-scene-benchmark';
 
-  const handlePreviewPlan = async () => {
+  // Estimate pre-flight cost based on intent keywords
+  const lowerIntent = intentText.toLowerCase();
+  const estPreFlight = /\b(video|walkthrough|flythrough|lidar|amr|wideo|nagraj|film)\b/.test(
+    lowerIntent
+  )
+    ? '$0.015'
+    : /\b(cuda|vllm|awq|pytorch|tflops|latency|policz|oblicz)\b/.test(lowerIntent)
+      ? '$0.012'
+      : '$0.011';
+
+  const handleTogglePlanDrawer = async () => {
+    if (openDrawer === 'plan') {
+      setOpenDrawer('none');
+      return;
+    }
+    setOpenDrawer('plan');
     try {
       const res = await callBackend<{ plan: GpuExecutionPlan }>('previewIntentPlan', {
         issueKey,
-        buildId: buildInput,
+        buildId: refInput,
         intent: intentText,
       });
       setPreviewPlan(res.plan);
-      setShowPlanDrawer(true);
-    } catch (err) {
-      setStatusMsg(`Błąd planowania: ${(err as Error).message}`);
+    } catch {
+      // keep existing plan if offline
     }
   };
 
-  const handleTriggerRun = async () => {
+  const handleRunOnGpu = async () => {
     setRunning(true);
-    setStatusMsg('');
+    setStatusNotice(null);
     try {
-      const res = await callBackend<{ run: GpuBenchmarkRun; runs: GpuBenchmarkRun[] }>(
-        'triggerGpuRun',
-        {
-          issueKey,
-          buildId: buildInput,
-          intent: intentText,
-          originSurface: 'jira',
-        }
-      );
+      const res = await callBackend<{
+        run: GpuBenchmarkRun;
+        runs: GpuBenchmarkRun[];
+        sprintSpendUsd: number;
+      }>('triggerGpuRun', {
+        issueKey,
+        buildId: refInput,
+        intent: intentText,
+        originSurface: 'jira',
+        postComment: true,
+      });
       setRuns(res.runs);
       setSelectedRunId(res.run.runId);
-      setPreviewPlan(res.run.plan || null);
-      if (res.run.plan?.workloadKind === 'cuda-compute' || res.run.plan?.workloadKind === 'video-flythrough') {
-        setActiveTab('artifacts');
+      setSprintSpendUsd(res.sprintSpendUsd);
+      setPreviewPlan(null);
+      if (openDrawer === 'plan') setOpenDrawer('none');
+      if (res.run.videoEvents?.[1]) {
+        setVideoTimeSec(res.run.videoEvents[1].timeSec);
       }
-      setStatusMsg(
-        res.run.mode === 'gcp'
-          ? `Agent uruchomił maszynę Spot GPU (${res.run.vmInstanceName})!`
-          : `Agent wykonał plan dla ${res.run.buildId}, zebrał artefakty i opublikował werdykt.`
-      );
     } catch (err) {
-      setStatusMsg(`Błąd uruchomienia: ${(err as Error).message}`);
+      setStatusNotice({ ok: false, text: (err as Error).message });
     } finally {
       setRunning(false);
     }
   };
 
-  const handleCaptureBug = async () => {
-    setStatusMsg('Tworzenie sub-taska w Jirze...');
+  const handleClearHistory = async () => {
+    await callBackend('clearIssueRuns', { issueKey });
+    setRuns([]);
+    setSelectedRunId('');
+    setStatusNotice(null);
+  };
+
+  const handleFileDefect = async () => {
+    if (!currentRun) return;
+    setStatusNotice(null);
     try {
       const res = await callBackend<{ createdKey: string; summary: string }>('capturePlaytestBug', {
         issueKey,
-        buildId: currentRun?.buildId || buildInput,
-        sceneName,
-        coordinates: `x:${(142 + camOffset * 0.2).toFixed(1)}, y:18.0, z:-89.2`,
-        observedFps: Math.round(currentRun?.avgFps || 28),
-        note: bugNote,
+        buildId: currentRun.buildId,
+        sceneName: currentRun.sceneName,
+        coordinates: defectCoords,
+        observedFps: Math.round(currentRun.avgFps || 0),
+        note: defectNote,
       });
-      setStatusMsg(`Utworzono zgłoszenie w Jirze: ${res.createdKey}`);
+      setOpenDrawer('none');
+      setStatusNotice({
+        ok: true,
+        text: `Created Jira sub-task ${res.createdKey}: ${res.summary}`,
+      });
     } catch (err) {
-      setStatusMsg(`Nie udało się utworzyć sub-taska: ${(err as Error).message}`);
+      setStatusNotice({ ok: false, text: (err as Error).message });
     }
   };
 
+  // Visual diff image assignment:
+  // On regression (BLOCK): baseline clean left vs candidate broken NaN shader right.
+  // On pass (SHIP): previous broken ref left vs verified clean candidate right.
+  const leftRenderSrc =
+    currentRun?.status === 'BLOCK' ? './renders/harbor-clean.jpg' : './renders/harbor-broken.jpg';
+  const rightRenderSrc =
+    currentRun?.status === 'BLOCK' ? './renders/harbor-broken.jpg' : './renders/harbor-clean.jpg';
+  const leftRenderLabel =
+    currentRun?.status === 'BLOCK' ? 'BASELINE · main' : 'PREVIOUS · regression ref';
+  const rightRenderLabel =
+    currentRun?.status === 'BLOCK'
+      ? `CANDIDATE · ${currentRun.buildId} (NaN Shader)`
+      : `CANDIDATE · ${currentRun?.buildId || 'fix/water-ssr'} (Verified)`;
+
+  // Video walkthrough instantaneous telemetry around 4.2s spike
+  const isNearSpike = Math.abs(videoTimeSec - 4.2) <= 0.55;
+  const instantFrameMs = isNearSpike ? 29.8 : 15.6;
+
+  // CUDA compute percentile numbers
+  const p50 = Number(currentRun?.computeResults?.p50LatencyMs ?? 12.4);
+  const p90 = Number(currentRun?.computeResults?.p90LatencyMs ?? 21.8);
+  const p95 = Number(currentRun?.computeResults?.p95LatencyMs ?? 26.1);
+  const p99 = Number(currentRun?.computeResults?.p99LatencyMs ?? 31.2);
+  const maxP99Sla = sla?.maxP99LatencyMs ?? 45.0;
+
   return (
-    <div className="fg-shell">
-      {/* Agentic Natural Language Intent Composer & Context Header */}
-      <div className="fg-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-        <div className="fg-row">
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-              <strong>🤖 FrameGate Agentic GPU • {sceneName}</strong>
-              <span className="fg-badge fg-badge-run">
-                {config?.mode === 'gcp' ? 'LIVE GCP GPU + GEMINI' : 'DEMO SANDBOX'}
-              </span>
-              {currentRun && (
-                <span
-                  className={`fg-badge ${
-                    currentRun.status === 'SHIP'
-                      ? 'fg-badge-ship'
-                      : currentRun.status === 'BLOCK'
-                      ? 'fg-badge-block'
-                      : 'fg-badge-run'
-                  }`}
-                >
-                  {currentRun.status === 'SHIP'
-                    ? 'GATE: SHIP WITH CONFIDENCE'
-                    : currentRun.status === 'BLOCK'
-                    ? 'GATE: BLOCK RELEASE / PR'
-                    : 'RUNNING ON GPU'}
-                </span>
-              )}
-            </div>
-            {sla && (
-              <div style={{ color: 'var(--fg-muted)', fontSize: 12, marginTop: 4 }}>
-                Kontekst SLA ({sla.sourceTitle}): min. <strong>{sla.minAvgFps} FPS</strong> • 1% low{' '}
-                <strong>{sla.minOnePercentLowFps} FPS</strong> • max VRAM <strong>{sla.maxVramGb} GB</strong> @{' '}
-                {sla.resolution}
+    <div className="fg-root">
+      <div className="fg-panel">
+        {/* Top Header */}
+        <div className="fg-topbar">
+          <div className="fg-brand">
+            <FrameGateMark />
+            <div>
+              <div className="fg-title">FrameGate Cloud GPU Verification</div>
+              <div className="fg-subtitle">
+                SLA: &ge;{sla?.minAvgFps ?? 60} FPS · &le;{maxP99Sla}ms p99 · &le;
+                {(sla?.maxVramGb ?? 6.0).toFixed(1)} GB VRAM
               </div>
+            </div>
+          </div>
+
+          <div className="fg-cluster">
+            <span className="fg-pill mono">
+              {config?.mode === 'gcp' ? 'BYOC Spot GPU' : 'Sandbox'} · Cycle $
+              {sprintSpendUsd.toFixed(3)}/${(config?.sprintBudgetUsd ?? 150).toFixed(0)}
+            </span>
+
+            {runs.length > 0 && (
+              <>
+                <select
+                  className="fg-select mono"
+                  style={{ width: 'auto', padding: '3px 8px', fontSize: 11 }}
+                  value={currentRun?.runId || ''}
+                  onChange={(e) => setSelectedRunId(e.target.value)}
+                >
+                  {runs.map((r) => (
+                    <option key={r.runId} value={r.runId}>
+                      {r.buildId} · {r.status} ({r.plan?.workloadKind || 'render'})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="fg-btn fg-btn-ghost"
+                  style={{ fontSize: 11 }}
+                  onClick={handleClearHistory}
+                  title="Clear issue run history"
+                >
+                  Reset
+                </button>
+              </>
+            )}
+
+            {currentRun && (
+              <span
+                className={
+                  currentRun.status === 'SHIP'
+                    ? 'fg-pill fg-pill-pass'
+                    : currentRun.status === 'BLOCK'
+                      ? 'fg-pill fg-pill-fail'
+                      : 'fg-pill fg-pill-warn'
+                }
+              >
+                <span className="fg-dot" />
+                {currentRun.status === 'SHIP'
+                  ? 'SHIP'
+                  : currentRun.status === 'BLOCK'
+                    ? 'BLOCKED'
+                    : 'RUNNING'}
+              </span>
             )}
           </div>
-          {runs.length > 1 && (
-            <select
-              className="fg-select"
-              style={{ width: 215 }}
-              value={currentRun?.runId || ''}
-              onChange={(e) => {
-                setSelectedRunId(e.target.value);
-                setPreviewPlan(null);
-              }}
-            >
-              {runs.map((r) => (
-                <option key={r.runId} value={r.runId}>
-                  {r.buildId} • {r.status} ({r.plan?.workloadKind || 'gpu'})
-                </option>
-              ))}
-            </select>
-          )}
         </div>
 
-        {/* NL Intent Box */}
-        <div>
-          <label className="fg-kpi-label">
-            Intencja w języku naturalnym (Agent sam dobierze paczkę, komendę VM, artefakty i docelowe surfaces):
-          </label>
+        {/* Natural Language Intent Composer */}
+        <div className="fg-composer">
+          <div className="fg-row">
+            <span style={{ fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>
+              Verification Intent (English or Polish)
+            </span>
+            <div className="fg-cluster">
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Ref / Branch:</span>
+              <input
+                className="fg-input mono"
+                style={{ width: 145, padding: '3px 7px', fontSize: 11.5 }}
+                value={refInput}
+                onChange={(e) => setRefInput(e.target.value)}
+                placeholder="fix/water-ssr"
+              />
+            </div>
+          </div>
+
           <textarea
             rows={2}
             className="fg-textarea"
             value={intentText}
             onChange={(e) => setIntentText(e.target.value)}
-            placeholder="Np. Odpal build-142 na karcie L4, nagraj 6s wideo przelotu kamery, policz FPS/VRAM i wystaw check na PR..."
+            placeholder="Describe what to package, execute on Spot GPU, and verify (e.g. Before/After render diff, headless simulation video, or CUDA/vLLM latency benchmark)..."
           />
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>
-            {INTENT_PRESETS.map((preset) => (
+
+          <div className="fg-cluster">
+            {SCENARIO_PRESETS.map((preset) => (
               <button
                 key={preset.label}
                 type="button"
-                className="fg-btn"
-                style={{ fontSize: 11, padding: '4px 8px' }}
+                className="fg-chip"
                 onClick={() => {
                   setIntentText(preset.intent);
-                  setBuildInput(preset.buildId);
+                  setRefInput(preset.ref);
+                  setPreviewPlan(null);
                 }}
               >
                 {preset.label}
               </button>
             ))}
           </div>
-        </div>
 
-        <div className="fg-row">
-          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-            <button type="button" className="fg-btn" onClick={handlePreviewPlan}>
-              🧠 Podgląd planu Agenta
-            </button>
-            <button
-              type="button"
-              className="fg-btn fg-btn-primary"
-              onClick={handleTriggerRun}
-              disabled={running}
-            >
-              {running ? 'Orkiestracja VM GPU...' : '⚡ Wykonaj intencję na Cloud GPU'}
-            </button>
-          </div>
-          {statusMsg && <span style={{ fontSize: 12, color: 'var(--fg-muted)' }}>{statusMsg}</span>}
-        </div>
-
-        {/* Collapsible Synthesized Execution Plan */}
-        {(showPlanDrawer || displayedPlan) && displayedPlan && (
-          <div
-            style={{
-              padding: 10,
-              borderRadius: 8,
-              border: '1px solid var(--fg-border)',
-              background: 'var(--fg-surface)',
-              fontSize: 12,
-              display: 'flex',
-              flexDirection: 'column',
-              gap: 6,
-            }}
-          >
-            <div className="fg-row">
-              <strong>
-                📋 Plan Wykonania Agenta ({displayedPlan.workloadKind} • środowisko:{' '}
-                {displayedPlan.packaging.detectedRuntime})
-              </strong>
+          <div className="fg-row" style={{ marginTop: 2 }}>
+            <div className="fg-cluster">
               <button
                 type="button"
-                className="fg-btn"
-                style={{ fontSize: 11, padding: '2px 8px' }}
-                onClick={() => setShowPlanDrawer(!showPlanDrawer)}
+                className="fg-btn fg-btn-primary"
+                disabled={running}
+                onClick={handleRunOnGpu}
               >
-                {showPlanDrawer ? 'Zwiń szczegóły' : 'Rozwiń szczegóły'}
+                {running ? 'Provisioning Spot GPU...' : 'Run on Cloud GPU'}
+              </button>
+              <span className="fg-pill mono">
+                Spot {(config?.gpuType || 'nvidia-l4').replace('nvidia-', '').toUpperCase()} · TTL{' '}
+                {config?.defaultTtlMinutes ?? 10}m · est. {estPreFlight}
+              </span>
+            </div>
+
+            <div className="fg-cluster">
+              <button type="button" className="fg-btn fg-btn-ghost" onClick={handleTogglePlanDrawer}>
+                {openDrawer === 'plan' ? 'Hide plan' : 'Execution plan'}
+              </button>
+              <button
+                type="button"
+                className="fg-btn fg-btn-ghost"
+                onClick={() => setOpenDrawer(openDrawer === 'setup' ? 'none' : 'setup')}
+              >
+                {openDrawer === 'setup' ? 'Hide setup' : 'Dev setup (.framegate.yml)'}
               </button>
             </div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-              <span className="fg-badge fg-badge-run">
-                Źródło: {displayedPlan.packaging.sourceRef}
-              </span>
-              <span className="fg-badge fg-badge-run">
-                Artefakty: {displayedPlan.requestedArtifacts.join(', ')}
-              </span>
-              <span className="fg-badge fg-badge-ship">
-                Surfaces: {displayedPlan.deliveryTargets.join(', ')}
+          </div>
+        </div>
+
+        {/* Optional Execution Plan Drawer */}
+        {openDrawer === 'plan' && activePlan && (
+          <div className="fg-drawer">
+            <div className="fg-row" style={{ marginBottom: 6 }}>
+              <strong>Synthesized Execution Plan ({activePlan.workloadKind})</strong>
+              <span className="fg-pill mono">
+                TTL {activePlan.ttlSeconds ?? 600}s · est. $
+                {(activePlan.estimatedCostUsd ?? 0.012).toFixed(3)}
               </span>
             </div>
-            {showPlanDrawer && (
-              <>
-                <div style={{ fontFamily: 'monospace', fontSize: 11, opacity: 0.9 }}>
-                  $ {displayedPlan.packaging.entrypointCommand}
+            <div
+              style={{
+                display: 'grid',
+                gridTemplateColumns: 'repeat(auto-fit, minmax(220px, 1fr))',
+                gap: 8,
+                marginBottom: 8,
+              }}
+            >
+              <div>
+                <div className="fg-metric-label">Container &amp; Runtime</div>
+                <div className="mono" style={{ fontSize: 11.5 }}>
+                  {activePlan.packaging.detectedRuntime}
                 </div>
-                <div style={{ color: 'var(--fg-muted)' }}>
-                  <strong>Obliczane wielkości:</strong> {displayedPlan.calculations.join(' • ')}
+                <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                  {activePlan.packaging.containerImage}
                 </div>
-              </>
-            )}
+              </div>
+              <div>
+                <div className="fg-metric-label">Acceptance Criteria &amp; Surface Routing</div>
+                <div style={{ fontSize: 11.5 }}>{activePlan.acceptanceCriteria.join(' · ')}</div>
+              </div>
+            </div>
+            <pre className="fg-console mono">{activePlan.packaging.entrypointCommand}</pre>
           </div>
         )}
 
-        {/* Navigation Tabs */}
-        <div
-          className="fg-row"
-          style={{ paddingTop: 8, borderTop: '1px solid var(--fg-border)' }}
-        >
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-            <button
-              className={`fg-btn ${activeTab === 'bench' ? 'fg-btn-primary' : ''}`}
-              onClick={() => setActiveTab('bench')}
-            >
-              🖼️ Screenshot Diff & Wykres SLA
-            </button>
-            <button
-              className={`fg-btn ${activeTab === 'artifacts' ? 'fg-btn-primary' : ''}`}
-              onClick={() => setActiveTab('artifacts')}
-            >
-              📦 Artefakty Agenta ({currentRun?.artifacts?.length || 0}) — Wideo / Obliczenia / Logi
-            </button>
-            <button
-              className={`fg-btn ${activeTab === 'live' ? 'fg-btn-primary' : ''}`}
-              onClick={() => setActiveTab('live')}
-            >
-              🎮 Playtest & 1-Click Bug Sub-task
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Tab 1: Screenshot Diff & FPS Telemetry */}
-      {activeTab === 'bench' && currentRun && (
-        <div className="fg-card" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
-          <div className="fg-grid-4">
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">Średnie FPS</div>
-              <div
-                className="fg-kpi-value"
-                style={{ color: currentRun.status === 'SHIP' ? '#22c55e' : '#f87171' }}
-              >
-                {currentRun.avgFps.toFixed(1)} FPS
-              </div>
-            </div>
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">1% Low FPS</div>
-              <div className="fg-kpi-value">{currentRun.onePercentLowFps.toFixed(1)} FPS</div>
-            </div>
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">Szczytowe VRAM</div>
-              <div className="fg-kpi-value">{currentRun.peakVramGb.toFixed(1)} GB</div>
-            </div>
-            <div className="fg-kpi">
-              <div className="fg-kpi-label">Koszt runu / Status VM</div>
-              <div className="fg-kpi-value">
-                ${currentRun.estimatedCostUsd.toFixed(3)} • {currentRun.vmTerminated ? 'OFF' : 'ON'}
-              </div>
-            </div>
-          </div>
-
-          <div>
+        {/* Optional Dev Setup Drawer */}
+        {openDrawer === 'setup' && (
+          <div className="fg-drawer">
             <div className="fg-row" style={{ marginBottom: 6 }}>
-              <span className="fg-kpi-label">Porównanie klatki z GPU (Suwak Before / After):</span>
-              <input
-                type="range"
-                min={5}
-                max={95}
-                value={splitPct}
-                onChange={(e) => setSplitPct(Number(e.target.value))}
-                style={{ width: 160 }}
-              />
+              <strong>Zero-Friction Repo Resolution &amp; .framegate.yml</strong>
+              <span className="fg-pill">Auto-linked via Jira Development / Bitbucket PR</span>
             </div>
-            <canvas ref={compCanvasRef} width={720} height={195} className="fg-canvas" />
+            <p style={{ margin: '0 0 8px', color: 'var(--text-secondary)' }}>
+              Developers write plain-language intents on the issue or PR. FrameGate resolves the
+              branch automatically and maps the intent onto whitelisted profiles in{' '}
+              <code className="mono">.framegate.yml</code> (or auto-discovers{' '}
+              <code className="mono">Dockerfile.gpu</code> / <code className="mono">bench_*.py</code>
+              ).
+            </p>
+            <pre className="fg-console mono">{FRAMEGATE_YAML_SNIPPET}</pre>
           </div>
+        )}
 
-          <div>
-            <div className="fg-kpi-label" style={{ marginBottom: 6 }}>
-              Przebieg klatek FPS w czasie (przerywana linia = próg SLA z Confluence):
-            </div>
-            <canvas ref={fpsCanvasRef} width={720} height={105} className="fg-canvas" />
-          </div>
-
+        {statusNotice && (
           <div
             style={{
-              padding: 10,
-              borderRadius: 8,
-              border: '1px solid var(--fg-border)',
-              background: 'var(--fg-surface)',
+              margin: '8px 14px',
+              padding: '8px 12px',
+              borderRadius: 6,
               fontSize: 12,
+              border: `1px solid ${statusNotice.ok ? 'var(--pass-border)' : 'var(--fail-border)'}`,
+              background: statusNotice.ok ? 'var(--pass-bg)' : 'var(--fail-bg)',
+              color: statusNotice.ok ? 'var(--pass-fg)' : 'var(--fail-fg)',
             }}
           >
-            <strong>🤖 Werdykt Bramki (Jira Workflow + Bitbucket PR):</strong> {currentRun.summary}
+            {statusNotice.text}
           </div>
-        </div>
-      )}
+        )}
 
-      {/* Tab 2: Multi-Modal Agent Artifacts (Screenshots, Video, CUDA Compute Metrics, Logs) */}
-      {activeTab === 'artifacts' && currentRun && (
-        <div className="fg-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <strong>
-            Zebrane wyniki dla intencji: <em>„{currentRun.intent || 'Weryfikacja GPU'}”</em>
-          </strong>
-
-          {currentRun.computeResults && (
-            <div className="fg-grid-4">
-              {Object.entries(currentRun.computeResults).map(([k, v]) => (
-                <div key={k} className="fg-kpi">
-                  <div className="fg-kpi-label">{k}</div>
-                  <div className="fg-kpi-value">{String(v)}</div>
-                </div>
-              ))}
-            </div>
-          )}
-
-          {(currentRun.artifacts || []).map((art, idx) => (
-            <div
-              key={`${art.kind}-${idx}`}
-              style={{
-                padding: 10,
-                borderRadius: 8,
-                border: '1px solid var(--fg-border)',
-                background: 'var(--fg-surface)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 4,
-              }}
+        {/* Clean Empty State vs Polymorphic Evidence View */}
+        {!currentRun ? (
+          <div className="fg-empty">
+            <svg
+              width="28"
+              height="28"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="var(--text-muted)"
+              strokeWidth="1.6"
             >
-              <div className="fg-row">
-                <strong>{art.title}</strong>
-                <span className="fg-badge fg-badge-run">
-                  {art.kind.toUpperCase()} • {art.mimeType}
+              <rect x="3" y="4" width="18" height="12" rx="2" />
+              <path d="M8 20h8M12 16v4" />
+            </svg>
+            <strong style={{ fontSize: 13 }}>
+              No GPU verification runs on {issueKey} yet
+            </strong>
+            <span style={{ maxWidth: 490, fontSize: 12, color: 'var(--text-muted)' }}>
+              Select one of the starter scenarios above or type any verification intent. FrameGate
+              packages the target branch onto an ephemeral Spot GPU, collects render diffs,
+              walkthrough video, or CUDA latency metrics, and auto-deletes the VM immediately.
+            </span>
+          </div>
+        ) : (
+          <>
+            {/* Compact 4-Step Agent Execution Trace */}
+            <div className="fg-trace">
+              <span className="fg-trace-step">
+                <strong>1. Intent</strong>
+                <span className="mono">{currentWorkload}</span>
+              </span>
+              <span className="fg-trace-sep">&rarr;</span>
+              <span className="fg-trace-step">
+                <strong>2. Package</strong>
+                <span className="mono">{currentRun.buildId}</span>
+              </span>
+              <span className="fg-trace-sep">&rarr;</span>
+              <span className="fg-trace-step">
+                <strong>3. Spot GPU</strong>
+                <span className="mono">
+                  {currentRun.durationSec}s · ${currentRun.estimatedCostUsd.toFixed(3)} ·{' '}
+                  {currentRun.vmTerminated ? 'VM Deleted' : 'Active'}
                 </span>
-              </div>
-              <div style={{ fontSize: 12, color: 'var(--fg-muted)' }}>{art.description}</div>
-              {art.metrics && (
-                <div style={{ display: 'flex', gap: 12, flexWrap: 'wrap', fontSize: 11, marginTop: 4 }}>
-                  {Object.entries(art.metrics).map(([mk, mv]) => (
-                    <span key={mk}>
-                      <strong>{mk}:</strong> {String(mv)}
+              </span>
+              <span className="fg-trace-sep">&rarr;</span>
+              <span className="fg-trace-step">
+                <strong>4. Verdict</strong>
+                <span className="mono">{currentRun.status}</span>
+              </span>
+            </div>
+
+            {/* POLYMORPHIC VIEW A: CUDA / ML Compute Benchmark */}
+            {currentWorkload === 'cuda-compute' ? (
+              <>
+                <div className="fg-metrics-strip">
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Token Throughput</div>
+                    <div className="fg-metric-value mono">
+                      {String(currentRun.computeResults?.throughput || '1,482 tok/s')}
+                    </div>
+                    <div className="fg-metric-sub">FP16 / INT4 AWQ</div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">p99 Decode Latency</div>
+                    <div
+                      className="fg-metric-value mono"
+                      style={{
+                        color: p99 > maxP99Sla ? 'var(--fail-fg)' : 'var(--pass-fg)',
+                      }}
+                    >
+                      {p99.toFixed(1)} ms
+                    </div>
+                    <div className="fg-metric-sub">SLA &le; {maxP99Sla.toFixed(1)} ms</div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Tensor Core Compute</div>
+                    <div className="fg-metric-value mono">
+                      {String(currentRun.computeResults?.fp16Tflops ?? '119.6')} TFLOPS
+                    </div>
+                    <div className="fg-metric-sub">{currentRun.gpuModel}</div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Peak Allocated VRAM</div>
+                    <div
+                      className="fg-metric-value mono"
+                      style={{
+                        color:
+                          currentRun.peakVramGb > (sla?.maxVramGb ?? 6.0)
+                            ? 'var(--fail-fg)'
+                            : undefined,
+                      }}
+                    >
+                      {currentRun.peakVramGb.toFixed(1)} GB
+                    </div>
+                    <div className="fg-metric-sub">
+                      Ceiling &le; {(sla?.maxVramGb ?? 6.0).toFixed(1)} GB
+                    </div>
+                  </div>
+                </div>
+
+                <div className="fg-viewport-wrap">
+                  <div className="fg-bars">
+                    <div className="fg-row" style={{ fontSize: 11.5, marginBottom: 2 }}>
+                      <strong>Decode Latency Percentiles (1,024 requests)</strong>
+                      <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                        SLA ceiling: {maxP99Sla.toFixed(1)} ms
+                      </span>
+                    </div>
+                    {[
+                      { label: 'p50', val: p50 },
+                      { label: 'p90', val: p90 },
+                      { label: 'p95', val: p95 },
+                      { label: 'p99', val: p99 },
+                    ].map((row) => {
+                      const pct = Math.min(100, (row.val / 75) * 100);
+                      const over = row.val > maxP99Sla;
+                      return (
+                        <div key={row.label} className="fg-bar-row">
+                          <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+                            {row.label}
+                          </span>
+                          <div className="fg-bar-track">
+                            <div
+                              className="fg-bar-fill"
+                              style={{
+                                width: `${pct}%`,
+                                background: over ? 'var(--fail-fg)' : 'var(--accent)',
+                              }}
+                            />
+                          </div>
+                          <span
+                            className="mono"
+                            style={{
+                              textAlign: 'right',
+                              color: over ? 'var(--fail-fg)' : 'var(--text-primary)',
+                            }}
+                          >
+                            {row.val.toFixed(1)} ms
+                          </span>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  <pre className="fg-console mono">
+                    {(
+                      currentRun.consoleLines || [
+                        `$ ${currentRun.plan?.packaging.entrypointCommand || 'python3 bench_gpu_compute.py'}`,
+                        `[benchmark] throughput=${currentRun.computeResults?.throughput || '1,482 tok/s'} p99=${p99.toFixed(1)}ms`,
+                      ]
+                    ).join('\n')}
+                  </pre>
+                </div>
+              </>
+            ) : currentWorkload === 'video-flythrough' ? (
+              /* POLYMORPHIC VIEW B: Headless Simulation Video Walkthrough */
+              <>
+                <div className="fg-metrics-strip">
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Sustained Sim Rate</div>
+                    <div className="fg-metric-value mono">{currentRun.avgFps.toFixed(1)} FPS</div>
+                    <div className="fg-metric-sub">SLA &ge; {sla?.minAvgFps ?? 60} FPS</div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">1% Low Rate</div>
+                    <div className="fg-metric-value mono">
+                      {currentRun.onePercentLowFps.toFixed(1)} FPS
+                    </div>
+                    <div className="fg-metric-sub">
+                      SLA &ge; {sla?.minOnePercentLowFps ?? 45} FPS
+                    </div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Peak Raycast Spike</div>
+                    <div className="fg-metric-value mono" style={{ color: 'var(--warn-fg)' }}>
+                      29.8 ms
+                    </div>
+                    <div className="fg-metric-sub">@ 00:04.2 sector-b2</div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Peak GPU Memory</div>
+                    <div className="fg-metric-value mono">
+                      {currentRun.peakVramGb.toFixed(1)} GB
+                    </div>
+                    <div className="fg-metric-sub">NVENC 1080p60 capture</div>
+                  </div>
+                </div>
+
+                <div className="fg-viewport-wrap">
+                  <div className="fg-split-stage">
+                    <img
+                      src="./renders/sim-warehouse.jpg"
+                      alt="Headless AMR Warehouse LiDAR Simulation"
+                      className="fg-split-img"
+                      style={{
+                        transform: `scale(1.04) translateX(${((videoTimeSec - 4) * -1.4).toFixed(2)}%)`,
+                        transition: 'transform 0.18s linear',
+                      }}
+                    />
+                    <div className="fg-hud-tag mono" style={{ left: 10 }}>
+                      SIM WALKTHROUGH · 00:0{videoTimeSec.toFixed(1)} / 00:08.0
+                    </div>
+                    <div
+                      className="fg-hud-tag mono"
+                      style={{
+                        right: 10,
+                        borderColor: isNearSpike
+                          ? 'rgba(245, 205, 71, 0.7)'
+                          : 'rgba(255,255,255,0.16)',
+                        color: isNearSpike ? '#f5cd47' : '#e6edf3',
+                      }}
+                    >
+                      Frame time: {instantFrameMs.toFixed(1)} ms{' '}
+                      {isNearSpike ? '· LiDAR raycast spike' : '· Nominal'}
+                    </div>
+                  </div>
+
+                  <div className="fg-row">
+                    <button
+                      type="button"
+                      className="fg-btn"
+                      style={{ padding: '4px 10px', fontSize: 11.5 }}
+                      onClick={() => setVideoPlaying((p) => !p)}
+                    >
+                      {videoPlaying ? 'Pause' : 'Play 8.0s Capture'}
+                    </button>
+                    <input
+                      type="range"
+                      min={0}
+                      max={8}
+                      step={0.1}
+                      value={videoTimeSec}
+                      onChange={(e) => {
+                        setVideoPlaying(false);
+                        setVideoTimeSec(Number(e.target.value));
+                      }}
+                      style={{ flex: 1 }}
+                    />
+                    <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                      00:0{videoTimeSec.toFixed(1)}s
                     </span>
-                  ))}
+                  </div>
+
+                  <div className="fg-cluster">
+                    {(
+                      currentRun.videoEvents || [
+                        {
+                          timeSec: 1.4,
+                          label: 'Warmup OK',
+                          frameTimeMs: 13.8,
+                          severity: 'nominal' as const,
+                        },
+                        {
+                          timeSec: 4.2,
+                          label: 'LiDAR raycast spike',
+                          frameTimeMs: 29.8,
+                          severity: 'spike' as const,
+                        },
+                        {
+                          timeSec: 6.8,
+                          label: 'Obstacle clearance 0.42 m',
+                          frameTimeMs: 15.6,
+                          severity: 'nominal' as const,
+                        },
+                      ]
+                    ).map((ev) => (
+                      <button
+                        key={`${ev.timeSec}-${ev.label}`}
+                        type="button"
+                        className="fg-chip mono"
+                        onClick={() => {
+                          setVideoPlaying(false);
+                          setVideoTimeSec(ev.timeSec);
+                          setDefectCoords(`00:0${ev.timeSec.toFixed(1)} · sim-warehouse`);
+                          setDefectNote(`${ev.label} (${ev.frameTimeMs} ms frame time)`);
+                        }}
+                      >
+                        00:0{ev.timeSec.toFixed(1)} · {ev.label} ({ev.frameTimeMs}ms)
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </>
+            ) : (
+              /* POLYMORPHIC VIEW C: Pixel-Aligned Visual Render Diff (Default 3D / Shader Workload) */
+              <>
+                <div className="fg-metrics-strip">
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Pixel Diff (SSIM)</div>
+                    <div
+                      className="fg-metric-value mono"
+                      style={{
+                        color:
+                          currentRun.status === 'BLOCK' ? 'var(--fail-fg)' : 'var(--pass-fg)',
+                      }}
+                    >
+                      {(
+                        currentRun.visualDiffPct ??
+                        (currentRun.status === 'BLOCK' ? 34.8 : 0.14)
+                      ).toFixed(2)}
+                      %
+                    </div>
+                    <div className="fg-metric-sub">
+                      {currentRun.status === 'BLOCK' ? 'NaN specular divergence' : '99.86% match'}
+                    </div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Avg Frame Rate</div>
+                    <div
+                      className="fg-metric-value mono"
+                      style={{
+                        color:
+                          currentRun.avgFps < (sla?.minAvgFps ?? 60)
+                            ? 'var(--fail-fg)'
+                            : 'var(--pass-fg)',
+                      }}
+                    >
+                      {currentRun.avgFps.toFixed(1)} FPS
+                    </div>
+                    <div className="fg-metric-sub">SLA &ge; {sla?.minAvgFps ?? 60} FPS</div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">1% Low Frame Rate</div>
+                    <div className="fg-metric-value mono">
+                      {currentRun.onePercentLowFps.toFixed(1)} FPS
+                    </div>
+                    <div className="fg-metric-sub">
+                      SLA &ge; {sla?.minOnePercentLowFps ?? 45} FPS
+                    </div>
+                  </div>
+                  <div className="fg-metric-cell">
+                    <div className="fg-metric-label">Peak GPU Memory</div>
+                    <div
+                      className="fg-metric-value mono"
+                      style={{
+                        color:
+                          currentRun.peakVramGb > (sla?.maxVramGb ?? 6.0)
+                            ? 'var(--fail-fg)'
+                            : undefined,
+                      }}
+                    >
+                      {currentRun.peakVramGb.toFixed(1)} GB
+                    </div>
+                    <div className="fg-metric-sub">
+                      Ceiling &le; {(sla?.maxVramGb ?? 6.0).toFixed(1)} GB
+                    </div>
+                  </div>
+                </div>
+
+                <div className="fg-viewport-wrap">
+                  <div className="fg-split-stage">
+                    <img
+                      src={rightRenderSrc}
+                      alt="Candidate GPU Render"
+                      className="fg-split-img"
+                    />
+                    <img
+                      src={leftRenderSrc}
+                      alt="Baseline Reference Render"
+                      className="fg-split-img"
+                      style={{ clipPath: `inset(0 ${100 - splitPct}% 0 0)` }}
+                    />
+                    <div className="fg-split-divider" style={{ left: `${splitPct}%` }}>
+                      <div className="fg-split-handle">&harr;</div>
+                    </div>
+                    <div className="fg-hud-tag mono" style={{ left: 10 }}>
+                      {leftRenderLabel}
+                    </div>
+                    <div className="fg-hud-tag mono" style={{ right: 10 }}>
+                      {rightRenderLabel}
+                    </div>
+                  </div>
+
+                  <div className="fg-row">
+                    <span style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                      Before / After Wipe Loupe ({sceneName} · 1920x1080 Vulkan)
+                    </span>
+                    <input
+                      type="range"
+                      min={5}
+                      max={95}
+                      value={splitPct}
+                      onChange={(e) => setSplitPct(Number(e.target.value))}
+                      style={{ width: 200 }}
+                    />
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Gate Verdict, Attached Evidence & 1-Click Defect Sub-task Footer */}
+            <div className="fg-footer">
+              <div style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                <strong>Gate Summary:</strong> {currentRun.summary}
+              </div>
+
+              {(currentRun.artifacts || []).some((a) => a.filename) && (
+                <div className="fg-cluster">
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    Issue Attachments:
+                  </span>
+                  {(currentRun.artifacts || [])
+                    .filter((a) => a.filename)
+                    .map((art, i) => (
+                      <span key={`${art.filename}-${i}`} className="fg-pill mono">
+                        {art.filename}
+                        {art.jiraAttachmentId ? ` (#${art.jiraAttachmentId})` : ''}
+                      </span>
+                    ))}
+                </div>
+              )}
+
+              <div className="fg-row">
+                <div className="fg-cluster">
+                  <span
+                    className={
+                      currentRun.status === 'SHIP' ? 'fg-pill fg-pill-pass' : 'fg-pill fg-pill-fail'
+                    }
+                  >
+                    Jira Workflow Gate: {currentRun.status === 'SHIP' ? 'ALLOWED' : 'BLOCKED'}
+                  </span>
+                  <span className="fg-pill">Confluence SLA: Synced</span>
+                  <span className="fg-pill">
+                    Bitbucket Merge Check: {currentRun.status === 'SHIP' ? 'PASS' : 'BLOCKED'}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  className="fg-btn"
+                  onClick={() => setOpenDrawer(openDrawer === 'defect' ? 'none' : 'defect')}
+                >
+                  {openDrawer === 'defect' ? 'Cancel' : 'File Jira Sub-task'}
+                </button>
+              </div>
+
+              {openDrawer === 'defect' && (
+                <div
+                  style={{
+                    marginTop: 6,
+                    padding: 10,
+                    borderRadius: 6,
+                    border: '1px solid var(--border)',
+                    background: 'var(--bg-elevated)',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: 8,
+                    alignItems: 'center',
+                  }}
+                >
+                  <input
+                    className="fg-input mono"
+                    style={{ width: 175 }}
+                    value={defectCoords}
+                    onChange={(e) => setDefectCoords(e.target.value)}
+                    placeholder="Timecode / coords"
+                  />
+                  <input
+                    className="fg-input"
+                    style={{ flex: 1, minWidth: 220 }}
+                    value={defectNote}
+                    onChange={(e) => setDefectNote(e.target.value)}
+                    placeholder="Engineering defect summary..."
+                  />
+                  <button type="button" className="fg-btn fg-btn-primary" onClick={handleFileDefect}>
+                    Create Sub-task
+                  </button>
                 </div>
               )}
             </div>
-          ))}
-        </div>
-      )}
-
-      {/* Tab 3: Interactive Playtest & 1-Click Bug Sub-task */}
-      {activeTab === 'live' && (
-        <div className="fg-card" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-          <canvas
-            ref={liveCanvasRef}
-            width={720}
-            height={230}
-            className="fg-canvas"
-            style={{ cursor: 'crosshair' }}
-            onClick={(e) => {
-              const rect = e.currentTarget.getBoundingClientRect();
-              const rel = (e.clientX - rect.left) / rect.width - 0.5;
-              setCamOffset((prev) => prev + rel * 90);
-            }}
-          />
-          <div className="fg-row">
-            <input
-              className="fg-input"
-              style={{ flex: 1, minWidth: 220 }}
-              value={bugNote}
-              onChange={(e) => setBugNote(e.target.value)}
-              placeholder="Opisz zauważony błąd graficzny / spadek FPS..."
-            />
-            <button className="fg-btn fg-btn-primary" onClick={handleCaptureBug}>
-              📸 Złap Buga jako Sub-task w Jirze
-            </button>
-          </div>
-        </div>
-      )}
+          </>
+        )}
+      </div>
     </div>
   );
 }

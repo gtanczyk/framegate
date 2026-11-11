@@ -23,7 +23,7 @@ function base64UrlEncode(input: string | Buffer): string {
 export async function mintGcpAccessToken(serviceAccountRaw: string): Promise<string> {
   const sa = JSON.parse(serviceAccountRaw) as ServiceAccountJson;
   if (!sa.client_email || !sa.private_key) {
-    throw new Error('Nieprawidłowy klucz Service Account JSON (brak client_email lub private_key).');
+    throw new Error('Invalid GCP Service Account JSON (missing client_email or private_key).');
   }
 
   const nowSec = Math.floor(Date.now() / 1000);
@@ -58,7 +58,7 @@ export async function mintGcpAccessToken(serviceAccountRaw: string): Promise<str
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`Błąd autoryzacji OAuth2 GCP (${res.status}): ${errText}`);
+    throw new Error(`GCP OAuth2 token exchange failed (${res.status}): ${errText}`);
   }
 
   const data = (await res.json()) as { access_token: string };
@@ -126,6 +126,9 @@ shutdown -h now
     scheduling: {
       provisioningModel: 'SPOT',
       instanceTerminationAction: 'DELETE',
+      maxRunDuration: {
+        seconds: String(Math.max(60, (config.defaultTtlMinutes || 10) * 60)),
+      },
       onHostMaintenance: 'TERMINATE',
       automaticRestart: false,
     },
@@ -205,7 +208,7 @@ export async function dispatchGcpSpotGpuRun(params: {
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`GCP Compute Engine API zwróciło błąd (${res.status}): ${errText}`);
+    throw new Error(`GCP Compute Engine API returned ${res.status}: ${errText}`);
   }
 
   return { instanceName };
@@ -230,6 +233,6 @@ export async function deleteGcpGpuInstance(params: {
 
   if (!res.ok && res.status !== 404) {
     const errText = await res.text();
-    throw new Error(`Nie udało się zatrzymać instancji GCP (${res.status}): ${errText}`);
+    throw new Error(`Failed to terminate GCP Spot instance (${res.status}): ${errText}`);
   }
 }

@@ -1,28 +1,45 @@
 <!DOCTYPE html>
-<html lang="pl">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>FrameGate Bitbucket Agentic GPU</title>
+    <title>FrameGate Cloud GPU PR Gate</title>
     <style>
       :root {
-        font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-        font-size: 13px;
+        font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif;
+        font-size: 12.5px;
         color: #172b4d;
       }
       body {
         margin: 0;
-        padding: 10px;
+        padding: 8px;
         background: transparent;
       }
+      .mono {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        font-variant-numeric: tabular-nums;
+      }
       .card {
-        border: 1px solid #dfe1e6;
+        border: 1px solid #dcdfe4;
         border-radius: 8px;
-        padding: 12px;
         background: #ffffff;
+        overflow: hidden;
+      }
+      .topbar {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 8px;
+        flex-wrap: wrap;
+        padding: 9px 12px;
+        background: #f7f8f9;
+        border-bottom: 1px solid #ebecf0;
+      }
+      .body {
+        padding: 10px 12px;
         display: flex;
         flex-direction: column;
-        gap: 10px;
+        gap: 8px;
       }
       .row {
         display: flex;
@@ -33,57 +50,67 @@
       }
       .badge {
         font-size: 11px;
-        font-weight: 700;
-        padding: 2px 8px;
-        border-radius: 999px;
+        font-weight: 600;
+        padding: 2px 7px;
+        border-radius: 4px;
+        border: 1px solid #dcdfe4;
       }
       .ship {
-        background: #dcfce7;
-        color: #166534;
+        background: #dcfff1;
+        color: #1f845a;
+        border-color: #baf3db;
       }
       .block {
-        background: #fee2e2;
-        color: #991b1b;
+        background: #ffeceb;
+        color: #c9372c;
+        border-color: #ffd5d2;
       }
       .neutral {
-        background: #e0f2fe;
-        color: #075985;
+        background: #e9f2ff;
+        color: #0c66e4;
+        border-color: transparent;
       }
-      .grid {
+      .strip {
         display: grid;
         grid-template-columns: repeat(3, 1fr);
-        gap: 8px;
-      }
-      .kpi {
-        background: #f8fafc;
-        border: 1px solid #e2e8f0;
+        border: 1px solid #ebecf0;
         border-radius: 6px;
-        padding: 6px 8px;
+        overflow: hidden;
+      }
+      .cell {
+        padding: 7px 9px;
+        border-right: 1px solid #ebecf0;
+      }
+      .cell:last-child {
+        border-right: none;
       }
       .kpi-label {
         font-size: 11px;
-        color: #64748b;
+        color: #626f86;
       }
       .kpi-val {
-        font-size: 14px;
-        font-weight: 700;
+        font-size: 13.5px;
+        font-weight: 600;
+        margin-top: 2px;
       }
       input, textarea, select {
         width: 100%;
         box-sizing: border-box;
-        border: 1px solid #cbd5e1;
+        border: 1px solid #dcdfe4;
         border-radius: 6px;
         padding: 6px 8px;
         font-size: 12px;
+        font-family: inherit;
       }
       button {
-        border: 1px solid #cbd5e1;
+        border: 1px solid #dcdfe4;
         border-radius: 6px;
         padding: 6px 10px;
         font-weight: 600;
         font-size: 12px;
         cursor: pointer;
-        background: #f8fafc;
+        background: #ffffff;
+        color: #172b4d;
       }
       button.primary {
         background: #0c66e4;
@@ -93,7 +120,7 @@
     </style>
   </head>
   <body>
-    <div id="app">Ładowanie FrameGate Agentic GPU...</div>
+    <div id="app">Loading FrameGate GPU Merge Gate...</div>
     <script src="./bundle.js"></script>
   </body>
 </html>

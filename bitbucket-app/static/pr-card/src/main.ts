@@ -20,23 +20,26 @@ async function renderSettings(root: HTMLElement) {
   const state = await callResolver<{ bridgeUrl: string; hasSecret: boolean }>('getBridgeSettings');
   root.innerHTML = `
     <div class="card">
-      <div>
-        <strong>FrameGate — Konfiguracja Mostu Bitbucket ↔ Jira Cloud GPU</strong>
-        <div style="font-size:12px;color:#64748b;margin-top:4px;">
-          Wklej adres Forge Webtrigger URL oraz sekret HMAC z ustawień FrameGate w Jirze (lub pozostaw puste dla trybu Demo Sandbox).
+      <div class="topbar">
+        <strong>FrameGate · Bitbucket &harr; Jira Spot GPU Bridge</strong>
+        <span class="badge neutral mono">${state.hasSecret ? 'HMAC CONFIGURED' : 'SANDBOX MODE'}</span>
+      </div>
+      <div class="body">
+        <div style="color:#44546f;">
+          Paste the Webtrigger URL and HMAC secret from Jira Admin &rarr; FrameGate Compute &amp; FinOps (or leave blank for Evaluation Sandbox).
         </div>
-      </div>
-      <div>
-        <label class="kpi-label">Jira FrameGate Webtrigger URL</label>
-        <input id="fg-url" placeholder="https://.../gpu-telemetry-callback" value="${escapeHtml(state.bridgeUrl)}" />
-      </div>
-      <div>
-        <label class="kpi-label">Współdzielony sekret HMAC (status: ${state.hasSecret ? 'SKONFIGUROWANY' : 'TRYB SANDBOX'})</label>
-        <input id="fg-sec" type="password" placeholder="Wklej sekret HMAC z panelu Admina Jiry..." />
-      </div>
-      <div class="row">
-        <button id="fg-save" class="primary">Zapisz połączenie</button>
-        <span id="fg-msg" style="font-size:12px;color:#166534;"></span>
+        <div>
+          <label class="kpi-label">FRAMEGATE_JIRA_WEBTRIGGER_URL</label>
+          <input id="fg-url" class="mono" placeholder="https://.../gpu-telemetry-callback" value="${escapeHtml(state.bridgeUrl)}" />
+        </div>
+        <div>
+          <label class="kpi-label">FRAMEGATE_HMAC_SECRET</label>
+          <input id="fg-sec" class="mono" type="password" placeholder="Shared HMAC secret from Jira Admin..." />
+        </div>
+        <div class="row">
+          <button id="fg-save" class="primary">Save Bridge Settings</button>
+          <span id="fg-msg" style="font-size:12px;color:#1f845a;"></span>
+        </div>
       </div>
     </div>
   `;
@@ -46,7 +49,7 @@ async function renderSettings(root: HTMLElement) {
     const bridgeSecret = (document.getElementById('fg-sec') as HTMLInputElement).value;
     await callResolver('saveBridgeSettings', { bridgeUrl, bridgeSecret });
     const msg = document.getElementById('fg-msg');
-    if (msg) msg.textContent = 'Zapisano ustawienia mostu FrameGate!';
+    if (msg) msg.textContent = 'Saved FrameGate bridge configuration.';
   });
 }
 
@@ -54,15 +57,17 @@ async function renderPrCard(root: HTMLElement) {
   const data = await callResolver<{
     prCtx: { issueKey: string; buildId: string; sourceBranch: string };
     gpuStatus: {
-      sla: { minAvgFps: number; maxVramGb: number };
+      sla: { minAvgFps: number; maxVramGb: number; maxP99LatencyMs?: number };
       latestRun: {
         buildId: string;
         status: string;
         avgFps: number;
         peakVramGb: number;
+        estimatedCostUsd?: number;
         intent?: string;
         summary: string;
         artifacts?: Array<{ kind: string; title: string }>;
+        computeResults?: Record<string, string | number>;
       } | null;
     };
     mergeVerdict: { success: boolean; message: string };
@@ -71,52 +76,64 @@ async function renderPrCard(root: HTMLElement) {
 
   const run = data.gpuStatus.latestRun;
   const badgeClass = data.mergeVerdict.success ? 'ship' : 'block';
-  const badgeLabel = data.mergeVerdict.success ? 'MERGE ALLOWED (SHIP)' : 'MERGE BLOCKED';
-  const artifacts = (run?.artifacts || []).map((a) => a.kind).join(', ') || 'brak';
+  const badgeLabel = data.mergeVerdict.success ? 'MERGE ALLOWED · SHIP' : 'MERGE BLOCKED';
+  const artifacts = (run?.artifacts || []).map((a) => a.kind).join(', ') || 'none';
+  const isCompute = Boolean(run?.computeResults?.p99LatencyMs !== undefined);
+
+  const primaryLabel = isCompute
+    ? `p99 Latency (<= ${data.gpuStatus.sla.maxP99LatencyMs ?? 45} ms)`
+    : `Avg Rate (>= ${data.gpuStatus.sla.minAvgFps} FPS)`;
+  const primaryVal = isCompute
+    ? `${run?.computeResults?.p99LatencyMs} ms`
+    : `${(run?.avgFps ?? 0).toFixed(1)} FPS`;
 
   root.innerHTML = `
     <div class="card">
-      <div class="row">
+      <div class="topbar">
         <div>
-          <strong>🤖 FrameGate GPU • ${escapeHtml(data.prCtx.issueKey)}</strong>
-          <span class="badge neutral">${escapeHtml(data.isBridgeConfigured ? 'JIRA BRIDGE LIVE' : 'SANDBOX')}</span>
+          <strong>FrameGate Spot GPU</strong>
+          <span class="mono" style="color:#626f86;margin-left:6px;">${escapeHtml(data.prCtx.issueKey)}</span>
+          <span class="badge neutral mono" style="margin-left:6px;">${escapeHtml(data.isBridgeConfigured ? 'JIRA BRIDGE' : 'SANDBOX')}</span>
         </div>
-        <span class="badge ${badgeClass}">${badgeLabel}</span>
+        <span class="badge ${badgeClass} mono">${badgeLabel}</span>
       </div>
-      ${
-        run
-          ? `
-        <div class="grid">
-          <div class="kpi">
-            <div class="kpi-label">Średnie FPS (SLA >= ${data.gpuStatus.sla.minAvgFps})</div>
-            <div class="kpi-val">${run.avgFps.toFixed(1)} FPS</div>
+      <div class="body">
+        ${
+          run
+            ? `
+          <div class="strip">
+            <div class="cell">
+              <div class="kpi-label">${escapeHtml(primaryLabel)}</div>
+              <div class="kpi-val mono">${escapeHtml(primaryVal)}</div>
+            </div>
+            <div class="cell">
+              <div class="kpi-label">Peak VRAM (&le; ${data.gpuStatus.sla.maxVramGb} GB)</div>
+              <div class="kpi-val mono">${run.peakVramGb.toFixed(1)} GB</div>
+            </div>
+            <div class="cell">
+              <div class="kpi-label">Evidence</div>
+              <div class="kpi-val mono" style="font-size:11px;">${escapeHtml(artifacts)}</div>
+            </div>
           </div>
-          <div class="kpi">
-            <div class="kpi-label">VRAM (max ${data.gpuStatus.sla.maxVramGb} GB)</div>
-            <div class="kpi-val">${run.peakVramGb.toFixed(1)} GB</div>
-          </div>
-          <div class="kpi">
-            <div class="kpi-label">Artefakty Agenta</div>
-            <div class="kpi-val" style="font-size:11px;">${escapeHtml(artifacts)}</div>
-          </div>
+          <div style="color:#44546f;">${escapeHtml(data.mergeVerdict.message)}</div>
+        `
+            : `<div style="color:#626f86;">No Cloud GPU verification has run for ${escapeHtml(data.prCtx.issueKey)} yet.</div>`
+        }
+        <div>
+          <label class="kpi-label">PR Verification Intent (EN / PL):</label>
+          <textarea id="pr-intent" rows="2">${escapeHtml(
+            run?.intent ||
+              `Compare PR branch ${data.prCtx.sourceBranch} against main on Spot L4 GPU and enforce Confluence SLA`
+          )}</textarea>
         </div>
-        <div style="font-size:12px;color:#334155;">${escapeHtml(data.mergeVerdict.message)}</div>
-      `
-          : `<div style="font-size:12px;">Brak przebiegu GPU dla tego PR.</div>`
-      }
-      <div>
-        <label class="kpi-label">Zleć intencję NL dla tej gałęzi PR:</label>
-        <textarea id="pr-intent" rows="2">${escapeHtml(
-          run?.intent ||
-            `Sprawdź gałąź ${data.prCtx.sourceBranch} na GPU: zrób screenshoty Before/After, nagraj 6s wideo i wystaw Merge Check`
-        )}</textarea>
-      </div>
-      <div class="row">
-        <select id="pr-build" style="width:155px;">
-          <option value="build-142">build-142 (Fix • PASS)</option>
-          <option value="build-141">build-141 (Glitch • BLOCK)</option>
-        </select>
-        <button id="pr-run" class="primary">⚡ Wykonaj na GPU</button>
+        <div class="row">
+          <select id="pr-build" class="mono" style="width:185px;">
+            <option value="fix/water-ssr">fix/water-ssr (Candidate · PASS)</option>
+            <option value="build-141">build-141 (NaN Shader · BLOCK)</option>
+            <option value="feat/awq-kernel">feat/awq-kernel (CUDA / vLLM)</option>
+          </select>
+          <button id="pr-run" class="primary">Run on Spot GPU (~$0.011)</button>
+        </div>
       </div>
     </div>
   `;
@@ -129,7 +146,7 @@ async function renderPrCard(root: HTMLElement) {
     const intent = (document.getElementById('pr-intent') as HTMLTextAreaElement).value;
     const buildIdOverride = (document.getElementById('pr-build') as HTMLSelectElement).value;
     btn.disabled = true;
-    btn.textContent = 'Uruchamianie Agenta...';
+    btn.textContent = 'Provisioning Spot GPU...';
     await callResolver('triggerPrIntentRun', { intent, buildIdOverride });
     await renderPrCard(root);
   });
@@ -146,6 +163,6 @@ async function renderPrCard(root: HTMLElement) {
       await renderPrCard(root);
     }
   } catch (err) {
-    root.textContent = `Błąd inicjalizacji widoku Bitbucket: ${(err as Error).message}`;
+    root.textContent = `Failed to initialize Bitbucket PR Gate: ${(err as Error).message}`;
   }
 })();

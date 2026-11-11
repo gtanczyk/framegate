@@ -8,7 +8,7 @@ export interface WorkflowValidationResult {
 /**
  * Pure Jira Workflow Validator evaluator (`jira:workflowValidator`).
  * Blocks transitioning a Jira issue to Done / Ready for Release unless the latest
- * Cloud GPU benchmark run has passed all Confluence SLA thresholds (`status === 'SHIP'`).
+ * Cloud GPU verification run has passed all Confluence SLA thresholds (`status === 'SHIP'`).
  */
 export function evaluateWorkflowTransitionGate(
   issueKey: string,
@@ -17,11 +17,11 @@ export function evaluateWorkflowTransitionGate(
 ): WorkflowValidationResult {
   if (!runs || runs.length === 0) {
     const budgetHint = sla
-      ? ` (wymagane min. ${sla.minAvgFps} FPS, <= ${sla.maxVramGb} GB VRAM)`
+      ? ` (requires >= ${sla.minAvgFps} FPS or <= ${sla.maxP99LatencyMs ?? 45} ms p99, <= ${sla.maxVramGb} GB VRAM)`
       : '';
     return {
       result: false,
-      errorMessage: `FrameGate GPU Gate: Zadanie ${issueKey} nie ma jeszcze zweryfikowanego przebiegu Cloud GPU${budgetHint}. Uruchom benchmark w panelu FrameGate przed zamknięciem zgłoszenia.`,
+      errorMessage: `FrameGate GPU Gate BLOCKED: Issue ${issueKey} has no verified Cloud GPU run yet${budgetHint}. Run verification in the FrameGate panel before transitioning.`,
     };
   }
 
@@ -29,14 +29,14 @@ export function evaluateWorkflowTransitionGate(
   if (latest.status === 'RUNNING') {
     return {
       result: false,
-      errorMessage: `FrameGate GPU Gate: Benchmark Cloud GPU dla ${issueKey} (${latest.buildId}) nadal trwa na maszynie ${latest.gpuModel}. Poczekaj na werdykt SLA.`,
+      errorMessage: `FrameGate GPU Gate PENDING: Cloud GPU verification for ${issueKey} (${latest.buildId}) is still running on ${latest.gpuModel}. Wait for the SLA verdict.`,
     };
   }
 
   if (latest.status !== 'SHIP') {
     return {
       result: false,
-      errorMessage: `FrameGate GPU Gate ZABLOKOWANY (${latest.buildId}): ${latest.summary}`,
+      errorMessage: `FrameGate GPU Gate BLOCKED (${latest.buildId}): ${latest.summary}`,
     };
   }
 

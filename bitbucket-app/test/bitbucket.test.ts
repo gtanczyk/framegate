@@ -8,45 +8,46 @@ import {
 } from '../src/prLogic';
 
 describe('FrameGate Bitbucket PR Context & Merge Check Gate', () => {
-  it('extracts Jira issue key and build identifier from PR branch and title', () => {
+  it('extracts Jira issue key and build/branch identifier from PR branch and title', () => {
     const ctx = extractIssueAndBuildFromPr({
-      title: '[GAME-142] Fix swamp reflection shader in build-142',
-      sourceBranch: 'feature/GAME-142-vulkan-fix',
+      title: '[ENG-142] Fix PBR water reflection shader in build-142',
+      sourceBranch: 'fix/ENG-142-water-ssr',
     });
-    assert.equal(ctx.issueKey, 'GAME-142');
+    assert.equal(ctx.issueKey, 'ENG-142');
     assert.equal(ctx.buildId, 'build-142');
   });
 
   it('blocks Bitbucket PR merge when GPU run violates Confluence SLA (build-141)', () => {
     const ctx = extractIssueAndBuildFromPr({
-      title: 'WIP volumetric fog shader (build-141)',
-      sourceBranch: 'feature/GAME-142-broken-fog',
+      title: 'WIP water specular shader (build-141)',
+      sourceBranch: 'fix/ENG-142-broken-shader',
     });
     const status = buildSandboxPrStatus(
       ctx,
-      'Sprawdź tę gałąź na GPU, nagraj wideo i zablokuj Merge przy spadku FPS'
+      'Compare this branch on Spot GPU, record video, and block merge on FPS drop'
     );
     const verdict = evaluateBitbucketMergeCheck(ctx, status);
     assert.equal(verdict.success, false);
-    assert.match(verdict.message, /ZABLOKOWAŁ MERGE/);
+    assert.match(verdict.message, /MERGE BLOCKED/);
   });
 
-  it('allows Bitbucket PR merge when GPU intent run passes SLA (build-142)', () => {
+  it('allows Bitbucket PR merge when polymorphic CUDA or render run passes SLA', () => {
     const ctx = extractIssueAndBuildFromPr({
-      title: 'Fix swamp shader (build-142)',
-      sourceBranch: 'feature/GAME-142-shader-opt',
+      title: '[ENG-142] Optimize AWQ kernel latency',
+      sourceBranch: 'feat/ENG-142-awq-kernel',
     });
     const status = buildSandboxPrStatus(
       ctx,
-      'Zweryfikuj build-142: screenshoty + wideo 6s + CUDA obliczenia'
+      'Benchmark CUDA FP16 decode latency and TFLOPS on Spot L4'
     );
     const verdict = evaluateBitbucketMergeCheck(ctx, status);
     assert.equal(verdict.success, true);
     assert.match(verdict.message, /PASSED/);
+    assert.match(verdict.message, /p99/);
   });
 
   it('generates deterministic HMAC-SHA256 bridge signatures', () => {
-    const sig = signBridgeMessage('GET:GAME-142', 'secret-123');
+    const sig = signBridgeMessage('GET:ENG-142', 'secret-123');
     assert.equal(sig.length, 64);
   });
 });

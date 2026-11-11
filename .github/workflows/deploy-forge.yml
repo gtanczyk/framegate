@@ -85,11 +85,21 @@ jobs:
         env:
           TARGET_SITE: ${{ inputs.target_site || 'tanczyk-26.atlassian.net' }}
         run: |
-          forge install --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product jira -e development \
-            || forge install --upgrade --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product jira -e development
-          forge install --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product confluence -e development \
-            || forge install --upgrade --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product confluence -e development \
-            || echo "Confluence nieaktywne lub już połączone — pomijam."
+          EXISTING=$(forge install list --non-interactive 2>/dev/null || true)
+          echo "${EXISTING}"
+          if echo "${EXISTING}" | grep -Eiq "${TARGET_SITE}.*Jira|Jira.*${TARGET_SITE}"; then
+            forge install --upgrade --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product jira -e development \
+              || echo "Jira installation on ${TARGET_SITE} is already up to date with current scopes."
+          else
+            forge install --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product jira -e development
+          fi
+          if echo "${EXISTING}" | grep -Eiq "${TARGET_SITE}.*Confluence|Confluence.*${TARGET_SITE}"; then
+            forge install --upgrade --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product confluence -e development \
+              || echo "Confluence installation on ${TARGET_SITE} is already up to date with current scopes."
+          else
+            forge install --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product confluence -e development \
+              || echo "Confluence not active or already linked — skipping."
+          fi
 
       - name: Optional — Provision & Install on Rovo-Enabled Demo Site
         if: ${{ inputs.provision_rovo_demo_site == true }}

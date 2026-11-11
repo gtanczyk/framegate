@@ -1,11 +1,179 @@
 import api, { route } from '@forge/api';
-import { GpuBenchmarkRun, PlaytestBugInput } from '../types';
+import { randomBytes } from 'node:crypto';
+import { GeneratedArtifact, GpuBenchmarkRun, PlaytestBugInput } from '../types';
+
+export function buildMultipartAttachmentBody(
+  filename: string,
+  mimeType: string,
+  fileBytes: Buffer,
+  boundary = `----FrameGateBoundary${randomBytes(12).toString('hex')}`
+): { body: Buffer; contentType: string; boundary: string } {
+  const safeFilename = filename.replace(/["\r\n]/g, '_');
+  const safeMime = mimeType.replace(/[\r\n]/g, '') || 'application/octet-stream';
+
+  const header = Buffer.from(
+    `--${boundary}\r\n` +
+      `Content-Disposition: form-data; name="file"; filename="${safeFilename}"\r\n` +
+      `Content-Type: ${safeMime}\r\n\r\n`,
+    'utf8'
+  );
+  const footer = Buffer.from(`\r\n--${boundary}--\r\n`, 'utf8');
+
+  return {
+    body: Buffer.concat([header, fileBytes, footer]),
+    contentType: `multipart/form-data; boundary=${boundary}`,
+    boundary,
+  };
+}
+
+interface JiraCreatedAttachment {
+  id: string;
+  filename: string;
+  size: number;
+  mimeType?: string;
+  content?: string;
+  thumbnail?: string;
+}
 
 /**
- * Posts a structured Atlassian Document Format (ADF) comment on a Jira issue with GPU benchmark telemetry.
+ * Uploads binary artifacts (PNG screenshots, WebM video clips, JSON compute reports)
+ * to a Jira issue via /rest/api/3/issue/{issueKey}/attachments and strips base64Data
+ * so @forge/kvs only stores lightweight attachment metadata & links.
+ */
+export async function uploadArtifactsToJiraIssue(
+  issueKey: string,
+  artifacts: GeneratedArtifact[]
+): Promise<GeneratedArtifact[]> {
+  const sanitized: GeneratedArtifact[] = [];
+
+  for (const artifact of artifacts) {
+    const { base64Data, ...rest } = artifact;
+    if (!base64Data || base64Data.length === 0) {
+      sanitized.push(rest);
+      continue;
+    }
+
+    let fileBytes: Buffer;
+    try {
+      fileBytes = Buffer.from(base64Data, 'base64');
+    } catch {
+      sanitized.push(rest);
+      continue;
+    }
+
+    const ext =
+      rest.mimeType === 'video/webm'
+        ? 'webm'
+        : rest.mimeType === 'image/png'
+          ? 'png'
+          : rest.mimeType === 'application/json'
+            ? 'json'
+            : 'bin';
+    const filename =
+      rest.filename ||
+      `framegate-${rest.kind}-${Date.now().toString(36)}.${ext}`;
+
+    try {
+      const { body, contentType } = buildMultipartAttachmentBody(
+        filename,
+        rest.mimeType,
+        fileBytes
+      );
+
+      // Convert Buffer to exact ArrayBuffer slice for Forge requestJira compatibility
+      const arrayBufferBody = body.buffer.slice(
+        body.byteOffset,
+        body.byteOffset + body.byteLength
+      ) as ArrayBuffer;
+
+      const res = await api
+        .asApp()
+        .requestJira(route`/rest/api/3/issue/${issueKey}/attachments`, {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'X-Atlassian-Token': 'no-check',
+            'Content-Type': contentType,
+          },
+          body: arrayBufferBody,
+        });
+
+      if (res.ok) {
+        const createdList = (await res.json()) as JiraCreatedAttachment[];
+        const created = Array.isArray(createdList) ? createdList[0] : undefined;
+        if (created?.id) {
+          sanitized.push({
+            ...rest,
+            filename: created.filename || filename,
+            jiraAttachmentId: String(created.id),
+            downloadUrl:
+              created.content || `/rest/api/3/attachment/content/${created.id}`,
+            thumbnailUrl: created.thumbnail,
+            sizeBytes: created.size ?? fileBytes.byteLength,
+          });
+          continue;
+        }
+      } else {
+        const errText = await res.text();
+        console.warn(
+          `[FrameGate] Jira attachment upload returned ${res.status} on ${issueKey}: ${errText.slice(0, 200)}`
+        );
+      }
+    } catch (err) {
+      console.warn(`[FrameGate] Could not upload attachment ${filename} to ${issueKey}:`, err);
+    }
+
+    sanitized.push({
+      ...rest,
+      filename,
+      sizeBytes: fileBytes.byteLength,
+    });
+  }
+
+  return sanitized;
+}
+
+/**
+ * Posts a structured Atlassian Document Format (ADF) comment on a Jira issue with polymorphic GPU verification evidence.
  */
 export async function postBenchmarkCommentToJira(issueKey: string, run: GpuBenchmarkRun): Promise<void> {
-  const badge = run.status === 'SHIP' ? '✅ SHIP WITH CONFIDENCE' : '🛑 BLOCK RELEASE';
+  const badge = run.status === 'SHIP' ? '[SHIP]' : '[BLOCKED]';
+  const workload = run.plan?.workloadKind || '3d-scene-benchmark';
+  const attachedFiles = (run.artifacts || [])
+    .filter((a) => a.jiraAttachmentId && a.filename)
+    .map((a) => `${a.filename} (${Math.max(1, Math.round((a.sizeBytes || 1024) / 1024))} KB)`);
+
+  const bulletLines: string[] = [
+    `Intent: ${run.intent || 'Automated Cloud GPU verification'}`,
+    `Workload / Ref: ${run.sceneName} (${run.buildId}) | Hardware: ${run.gpuModel}`,
+  ];
+
+  if (workload === 'cuda-compute' && run.computeResults) {
+    bulletLines.push(
+      `CUDA Telemetry: throughput ${run.computeResults.throughput || 'n/a'} | p99 decode latency ${run.computeResults.p99LatencyMs ?? 'n/a'} ms | Tensor Core ${run.computeResults.fp16Tflops ?? 'n/a'} TFLOPS`
+    );
+    bulletLines.push(
+      `Peak Allocated VRAM: ${run.peakVramGb.toFixed(1)} GB | Exit Code: ${run.computeResults.exitCode ?? run.shaderErrors}`
+    );
+  } else {
+    const diffSegment =
+      typeof run.visualDiffPct === 'number' ? ` | SSIM Pixel Diff: ${run.visualDiffPct}%` : '';
+    bulletLines.push(
+      `Frame Telemetry: Avg ${run.avgFps.toFixed(1)} FPS | 1% Low ${run.onePercentLowFps.toFixed(1)} FPS${diffSegment}`
+    );
+    bulletLines.push(
+      `Peak GPU Memory: ${run.peakVramGb.toFixed(1)} GB | Shader / Validation Errors: ${run.shaderErrors}`
+    );
+  }
+
+  bulletLines.push(
+    `Execution & FinOps: ${run.durationSec}s wall time | $${run.estimatedCostUsd.toFixed(3)} Spot GPU cost | Instance terminated: ${run.vmTerminated ? 'YES' : 'IN PROGRESS'}`
+  );
+
+  if (attachedFiles.length > 0) {
+    bulletLines.push(`Attached Jira Evidence: ${attachedFiles.join(', ')}`);
+  }
+
   const body = {
     body: {
       version: 1,
@@ -14,7 +182,12 @@ export async function postBenchmarkCommentToJira(issueKey: string, run: GpuBench
         {
           type: 'heading',
           attrs: { level: 3 },
-          content: [{ type: 'text', text: `${badge} — FrameGate GPU Report (${run.buildId})` }],
+          content: [
+            {
+              type: 'text',
+              text: `${badge} FrameGate GPU Verification — ${run.buildId}`,
+            },
+          ],
         },
         {
           type: 'paragraph',
@@ -22,12 +195,7 @@ export async function postBenchmarkCommentToJira(issueKey: string, run: GpuBench
         },
         {
           type: 'bulletList',
-          content: [
-            `Scena: ${run.sceneName} | GPU: ${run.gpuModel}`,
-            `Średnie FPS: ${run.avgFps.toFixed(1)} FPS | 1% Low: ${run.onePercentLowFps.toFixed(1)} FPS`,
-            `Szczytowe VRAM: ${run.peakVramGb.toFixed(1)} GB | Błędy shaderów: ${run.shaderErrors}`,
-            `Czas trwania: ${run.durationSec}s | Koszt chmury: $${run.estimatedCostUsd.toFixed(3)} (VM wyłączona: ${run.vmTerminated ? 'TAK' : 'W TRAKCIE'})`,
-          ].map((line) => ({
+          content: bulletLines.map((line) => ({
             type: 'listItem',
             content: [{ type: 'paragraph', content: [{ type: 'text', text: line }] }],
           })),
@@ -51,7 +219,7 @@ export async function postBenchmarkCommentToJira(issueKey: string, run: GpuBench
 }
 
 /**
- * Creates a Sub-task (or linked Task fallback) in Jira when capturing a bug from a Cloud GPU playtest session.
+ * Creates a Sub-task (or linked Bug/Task fallback) in Jira when filing a defect from GPU verification evidence.
  */
 export async function createPlaytestBugInJira(
   input: PlaytestBugInput
@@ -62,7 +230,7 @@ export async function createPlaytestBugInJira(
   );
 
   if (!issueRes.ok) {
-    throw new Error(`Nie można odczytać zgłoszenia nadrzędnego ${input.issueKey} (${issueRes.status}).`);
+    throw new Error(`Unable to read parent Jira issue ${input.issueKey} (${issueRes.status}).`);
   }
 
   const parentIssue = (await issueRes.json()) as {
@@ -88,10 +256,15 @@ export async function createPlaytestBugInJira(
     const types = meta.issueTypes || meta.values || [];
     subtaskTypeId = types.find((t) => t.subtask)?.id;
     fallbackTypeId =
-      types.find((t) => /bug|błąd/i.test(t.name || ''))?.id || types.find((t) => !t.subtask)?.id;
+      types.find((t) => /bug|defect/i.test(t.name || ''))?.id ||
+      types.find((t) => !t.subtask)?.id;
   }
 
-  const summary = `[GPU Playtest ${input.buildId}] ${input.note} @ ${input.coordinates} (${input.observedFps} FPS)`;
+  const metricLabel = input.observedFps > 0 ? ` (${input.observedFps} FPS)` : '';
+  const summary = `[FrameGate ${input.buildId}] ${input.note} @ ${input.coordinates}${metricLabel}`.slice(
+    0,
+    240
+  );
   const adfDescription = {
     version: 1,
     type: 'doc',
@@ -101,18 +274,18 @@ export async function createPlaytestBugInJira(
         content: [
           {
             type: 'text',
-            text: `Zgłoszenie przechwycone automatycznie podczas sesji FrameGate Cloud GPU Playtest dla zadania ${input.issueKey}.`,
+            text: `Defect captured from FrameGate Cloud GPU verification evidence for parent issue ${input.issueKey}.`,
           },
         ],
       },
       {
         type: 'bulletList',
         content: [
-          `Build: ${input.buildId}`,
-          `Scena / Mapa: ${input.sceneName}`,
-          `Pozycja kamery: ${input.coordinates}`,
-          `Zmierzone FPS w chwili zrzutu: ${input.observedFps} FPS`,
-          `Notatka testera: ${input.note}`,
+          `Source Ref / Build: ${input.buildId}`,
+          `Workload / Scene: ${input.sceneName}`,
+          `Timecode / Coordinates: ${input.coordinates}`,
+          `Observed Telemetry: ${input.observedFps > 0 ? `${input.observedFps} FPS` : 'See parent GPU run evidence'}`,
+          `Engineering Note: ${input.note}`,
         ].map((item) => ({
           type: 'listItem',
           content: [{ type: 'paragraph', content: [{ type: 'text', text: item }] }],
@@ -133,7 +306,7 @@ export async function createPlaytestBugInJira(
   } else if (fallbackTypeId) {
     fields.issuetype = { id: fallbackTypeId };
   } else {
-    throw new Error('Brak dostępnych typów zgłoszeń w projekcie Jiry.');
+    throw new Error('No creatable Jira issue types found in target project.');
   }
 
   const createRes = await api.asApp().requestJira(route`/rest/api/3/issue`, {
@@ -147,7 +320,7 @@ export async function createPlaytestBugInJira(
 
   if (!createRes.ok) {
     const errBody = await createRes.text();
-    throw new Error(`Nie udało się utworzyć zgłoszenia w Jirze (${createRes.status}): ${errBody}`);
+    throw new Error(`Failed to create Jira defect issue (${createRes.status}): ${errBody}`);
   }
 
   const created = (await createRes.json()) as { key: string };

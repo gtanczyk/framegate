@@ -1,5 +1,7 @@
 export type ExecutionMode = 'sandbox' | 'gcp';
 
+export type BillingMode = 'sandbox' | 'byoc' | 'managed';
+
 export type VerdictStatus = 'SHIP' | 'BLOCK' | 'RUNNING';
 
 export type WorkloadKind =
@@ -31,6 +33,7 @@ export interface PerformanceSla {
   minAvgFps: number;
   minOnePercentLowFps: number;
   maxVramGb: number;
+  maxP99LatencyMs?: number;
 }
 
 export interface GpuExecutionPlan {
@@ -48,6 +51,15 @@ export interface GpuExecutionPlan {
   deliveryTargets: SurfaceTarget[];
   plannerEngine: 'vertex-gemini' | 'heuristic-agent';
   reasoningSteps: string[];
+  estimatedCostUsd?: number;
+  ttlSeconds?: number;
+}
+
+export interface VideoTimelineEvent {
+  timeSec: number;
+  label: string;
+  frameTimeMs: number;
+  severity: 'nominal' | 'spike';
 }
 
 export interface GeneratedArtifact {
@@ -55,33 +67,57 @@ export interface GeneratedArtifact {
   title: string;
   description: string;
   mimeType: string;
+  filename?: string;
+  base64Data?: string;
+  jiraAttachmentId?: string;
+  downloadUrl?: string;
+  thumbnailUrl?: string;
+  gcsUri?: string;
+  sizeBytes?: number;
   metrics?: Record<string, string | number>;
   previewMeta?: Record<string, string | number>;
 }
 
 export interface GpuConfig {
   mode: ExecutionMode;
+  billingMode?: BillingMode;
   gcpProjectId: string;
   gcpZone: string;
   gpuType: 'nvidia-l4' | 'nvidia-tesla-t4';
   machineType: 'g2-standard-4' | 'n1-standard-4';
   runnerImage: string;
+  gcsBucket?: string;
   sprintBudgetUsd: number;
+  maxCostPerRunUsd?: number;
+  maxConcurrentVms?: number;
+  hardCapStop?: boolean;
+  requireApprovalForA100?: boolean;
+  artifactRetentionDays?: number;
   defaultTtlMinutes: number;
   hasServiceAccountSecret?: boolean;
   webtriggerUrl?: string;
   callbackSecret?: string;
 }
 
+export interface ProjectSpendSummary {
+  projectKey: string;
+  runs: number;
+  spendUsd: number;
+}
+
 export interface GpuBenchmarkRun {
   runId: string;
   issueKey: string;
+  projectKey?: string;
   buildId: string;
   sceneName: string;
   intent?: string;
   plan?: GpuExecutionPlan;
   artifacts?: GeneratedArtifact[];
   computeResults?: Record<string, string | number>;
+  videoEvents?: VideoTimelineEvent[];
+  consoleLines?: string[];
+  visualDiffPct?: number;
   mode: ExecutionMode;
   gpuModel: string;
   status: VerdictStatus;

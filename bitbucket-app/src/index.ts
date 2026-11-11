@@ -29,8 +29,8 @@ async function fetchPrMetadata(
 ): Promise<PrContextSummary> {
   if (!workspaceUuid || !repoUuid || !prId) {
     return extractIssueAndBuildFromPr({
-      title: '[GAME-142] Optimize volumetric swamp water shader (build-142)',
-      sourceBranch: 'feature/GAME-142-vulkan-water-fix',
+      title: '[ENG-142] Fix PBR water SSR NaN specular clamping',
+      sourceBranch: 'fix/ENG-142-water-ssr',
     });
   }
 
@@ -59,8 +59,8 @@ async function fetchPrMetadata(
   }
 
   return extractIssueAndBuildFromPr({
-    title: `PR #${prId} (GAME-142)`,
-    sourceBranch: 'feature/GAME-142-gpu-verify',
+    title: `PR #${prId} (ENG-142)`,
+    sourceBranch: 'fix/ENG-142-gpu-verify',
   });
 }
 

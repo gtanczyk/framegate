@@ -28,18 +28,21 @@ export function synthesizeExecutionPlanLocally(ctx: IntentPlanningContext): GpuE
   const rawIntent = (ctx.intent || '').trim();
   const lower = rawIntent.toLowerCase();
 
-  // 1. Detect explicit build / branch reference inside NL intent if present
-  const refMatch =
-    rawIntent.match(/\b(build-\d+|pr-\d+|commit-[a-f0-9]{6,}|feature\/[a-zA-Z0-9._-]+|main|master)\b/i);
-  const sourceRef = refMatch?.[1] || ctx.buildId || 'build-142';
+  // 1. Detect explicit branch, PR, commit, or build reference inside NL intent (EN + PL)
+  const refMatch = rawIntent.match(
+    /\b((?:fix|feat|feature|candidate|sim|perf|chore|hotfix)\/[a-zA-Z0-9._-]+|build-\d+|pr-\d+|commit-[a-f0-9]{6,}|main|master)\b/i
+  );
+  const sourceRef = refMatch?.[1] || ctx.buildId || 'candidate/head';
 
-  // 2. Classify workload kind from Natural Language intent
+  // 2. Classify workload kind from Natural Language intent (accepts both English and Polish)
   const isCompute =
-    /\b(cuda|pytorch|torch|llm|lora|model|trening|train|inferenc|benchmark oblicze|tflops|matrix|policz|oblicz|skrypt|python|tensor)\b/i.test(
+    /\b(cuda|pytorch|torch|vllm|llama|awq|fp16|int4|llm|lora|model|trening|train|inferenc|benchmark oblicze|tflops|matrix|policz|oblicz|skrypt|python|tensor|latency|throughput|tok\/s)\b/i.test(
       lower
     );
   const isVideo =
-    /\b(film|wideo|video|mp4|webm|nagraj|przelot|flythrough|clip|klip|animacj|nagranie)\b/i.test(lower);
+    /\b(film|wideo|video|mp4|webm|nagraj|przelot|flythrough|walkthrough|lidar|amr|isaac|robot|clip|klip|animacj|nagranie|scrubber)\b/i.test(
+      lower
+    );
   const isCustomScript =
     !isCompute && /\b(bash|cmd|uruchom komend|blender|renderuj scenę w blender)\b/i.test(lower);
 
@@ -51,15 +54,15 @@ export function synthesizeExecutionPlanLocally(ctx: IntentPlanningContext): GpuE
   // 3. Decide requested output artifacts from NL intent
   const requestedArtifacts = new Set<ArtifactKind>();
   if (
-    /\b(screen|zrzut|klatk|frame|diff|porówna|before\/after|obraz|png)\b/i.test(lower) ||
-    workloadKind === '3d-scene-benchmark'
+    workloadKind === '3d-scene-benchmark' ||
+    (!isCompute && /\b(screen|zrzut|klatk|frame|diff|porówna|before\/after|obraz|png|ssim|render|shader|pbr|ssr)\b/i.test(lower))
   ) {
     requestedArtifacts.add('screenshots');
   }
-  if (isVideo || /\b(film|wideo|video|przelot|nagraj|mp4|webm)\b/i.test(lower)) {
+  if (isVideo || /\b(film|wideo|video|przelot|walkthrough|flythrough|nagraj|mp4|webm)\b/i.test(lower)) {
     requestedArtifacts.add('video');
   }
-  if (isCompute || /\b(policz|oblicz|metryk|latency|throughput|loss|czas|wynik)\b/i.test(lower)) {
+  if (isCompute || /\b(policz|oblicz|metryk|latency|throughput|tflops|loss|wynik)\b/i.test(lower)) {
     requestedArtifacts.add('compute-metrics');
   }
   if (
@@ -69,56 +72,65 @@ export function synthesizeExecutionPlanLocally(ctx: IntentPlanningContext): GpuE
   ) {
     requestedArtifacts.add('fps-telemetry');
   }
-  if (/\b(log|shader|błęd|error|stderr|trace)\b/i.test(lower) || requestedArtifacts.size === 0) {
-    requestedArtifacts.add('logs');
-  }
-
-  // Always include logs for auditability
   requestedArtifacts.add('logs');
 
-  // 4. Determine packaging & VM execution recipe
-  let detectedRuntime = 'Godot 4.3 Headless Vulkan + Xvfb';
-  let entrypointCommand = `godot4 --headless --rendering-driver vulkan --path /workspace/${sourceRef} --scene "${ctx.sceneName}" --benchmark-frames 600`;
+  // 4. Determine packaging, container profile, calculations, SLA criteria & FinOps estimate
+  const ttlSeconds = Math.max(60, (ctx.config.defaultTtlMinutes || 10) * 60);
+  let estimatedCostUsd = 0.011;
+  let detectedRuntime = 'Vulkan 1.3 Headless + Xvfb + SSIM Frame Comparator';
+  let containerImage = ctx.config.runnerImage || 'ghcr.io/gtanczyk/framegate-vulkan-runner:4.3';
+  let entrypointCommand = `framegate-vulkan-bench --ref "${sourceRef}" --scene "${ctx.sceneName}" --frames 600 --resolution 1920x1080 --ssim-baseline main`;
   let calculations: string[] = [
-    'avg_fps (średni klatkaż z 600 klatek)',
-    'p1_low_fps (1% najwolniejszych klatek)',
-    'peak_vram_gb (szczyt pamięci z nvidia-smi)',
-    'shader_compile_errors',
+    'ssim_pixel_diff_pct',
+    'avg_fps (600-frame window)',
+    'p1_low_fps (99th percentile frame time)',
+    'peak_vram_gb (nvidia-smi)',
   ];
   let acceptanceCriteria: string[] = [
-    `Avg FPS >= ${ctx.sla.minAvgFps} (${ctx.sla.sourceTitle})`,
-    `1% Low FPS >= ${ctx.sla.minOnePercentLowFps}`,
-    `Peak VRAM <= ${ctx.sla.maxVramGb} GB`,
-    'Zero błędów kompilacji shaderów Vulkan',
+    `Avg Frame Rate >= ${ctx.sla.minAvgFps} FPS (${ctx.sla.sourceTitle})`,
+    `1% Low Frame Rate >= ${ctx.sla.minOnePercentLowFps} FPS`,
+    `Peak GPU Memory <= ${ctx.sla.maxVramGb.toFixed(1)} GB`,
+    'Zero Vulkan shader compilation or NaN pixel artifacts',
   ];
 
   if (workloadKind === 'video-flythrough') {
-    detectedRuntime = 'Godot 4.3 Vulkan + Xvfb + FFmpeg NVENC Recorder';
-    entrypointCommand = `xvfb-run -s "-screen 0 1920x1080x24" ffmpeg-nvenc-wrap --duration 6s --out /artifacts/flythrough.webm -- godot4 --rendering-driver vulkan --path /workspace/${sourceRef} --camera-spline flythrough`;
+    estimatedCostUsd = 0.015;
+    detectedRuntime = 'Headless Physics & Sensor Sim + NVENC H.264/VP9 Recorder';
+    containerImage = 'ghcr.io/gtanczyk/framegate-sim-nvenc:2026.1';
+    entrypointCommand = `xvfb-run -s "-screen 0 1920x1080x24" framegate-sim-record --ref "${sourceRef}" --suite "${ctx.sceneName}" --duration 8s --nvenc --out /artifacts/walkthrough.mp4`;
     calculations = [
-      'avg_fps_during_recording',
-      'frame_time_jitter_ms',
-      'peak_vram_gb',
-      'encoded_video_bitrate_mbps',
-    ];
-  } else if (workloadKind === 'cuda-compute') {
-    detectedRuntime = 'Python 3.11 + PyTorch 2.5 CUDA 12.4 + nvidia-smi';
-    entrypointCommand = `python3 /workspace/${sourceRef}/gpu_workload.py --device cuda:0 --precision fp16 --emit-json /artifacts/compute_metrics.json`;
-    calculations = [
-      'throughput_ops_per_sec (przepustowość GPU)',
-      'p99_latency_ms (opóźnienie 99. percentyla)',
-      'fp16_tflops (efektywna moc obliczeniowa)',
+      'frame_time_p99_spike_ms',
+      'avg_fps_during_capture',
+      'obstacle_clearance_min_m',
       'peak_vram_gb',
     ];
     acceptanceCriteria = [
-      'Kod wyjścia procesu == 0 (brak OOM / NaN)',
-      'p99 Latency <= 25.0 ms',
-      `Peak VRAM <= ${ctx.sla.maxVramGb} GB`,
+      `Sustained Simulation >= ${ctx.sla.minAvgFps} FPS`,
+      `1% Low >= ${ctx.sla.minOnePercentLowFps} FPS`,
+      `Peak GPU Memory <= ${ctx.sla.maxVramGb.toFixed(1)} GB`,
+    ];
+  } else if (workloadKind === 'cuda-compute') {
+    estimatedCostUsd = 0.012;
+    const maxP99 = ctx.sla.maxP99LatencyMs ?? 45.0;
+    detectedRuntime = 'CUDA 12.4 + PyTorch 2.5 + vLLM AWQ Benchmark Suite';
+    containerImage = 'nvcr.io/nvidia/pytorch:24.10-py3';
+    entrypointCommand = `python3 bench_gpu_compute.py --ref "${sourceRef}" --device cuda:0 --dtype fp16 --requests 1024 --json-out /artifacts/compute_metrics.json`;
+    calculations = [
+      'token_throughput_per_sec',
+      'decode_latency_percentiles_ms (p50/p90/p95/p99)',
+      'tensor_core_fp16_tflops',
+      'peak_allocated_vram_gb',
+    ];
+    acceptanceCriteria = [
+      'Process exit code == 0 (zero CUDA OOM / NaN)',
+      `p99 Decode Latency <= ${maxP99.toFixed(1)} ms (${ctx.sla.sourceTitle})`,
+      `Peak Allocated VRAM <= ${ctx.sla.maxVramGb.toFixed(1)} GB`,
     ];
   } else if (workloadKind === 'custom-gpu-script') {
-    detectedRuntime = 'Ubuntu 22.04 CUDA 12.4 + Blender / Custom CLI';
-    entrypointCommand = `bash /workspace/${sourceRef}/run_gpu_task.sh --output /artifacts`;
-    calculations = ['wall_time_sec', 'peak_vram_gb', 'gpu_utilization_pct'];
+    estimatedCostUsd = 0.013;
+    detectedRuntime = 'Ubuntu 22.04 CUDA 12.4 + Declarative .framegate.yml Runner';
+    entrypointCommand = `framegate-exec --ref "${sourceRef}" --profile default --artifacts /artifacts`;
+    calculations = ['wall_time_sec', 'peak_vram_gb', 'gpu_sm_utilization_pct'];
   }
 
   // 5. Decide surface routing targets based on context + NL intent
@@ -126,19 +138,11 @@ export function synthesizeExecutionPlanLocally(ctx: IntentPlanningContext): GpuE
     'jira-issue-panel',
     'jira-comment',
     'jira-workflow-gate',
+    'confluence-macro',
   ]);
   if (
-    ctx.originSurface === 'confluence' ||
-    /\b(confluence|makro|macro|specyfikacj|dokumentacj)\b/i.test(lower)
-  ) {
-    deliveryTargets.add('confluence-macro');
-  } else {
-    // Keep Confluence macro live-synced via shared issue runs store
-    deliveryTargets.add('confluence-macro');
-  }
-  if (
     ctx.originSurface === 'bitbucket' ||
-    /\b(bitbucket|pr\b|pull request|merge|branch|gałąź)\b/i.test(lower)
+    /\b(bitbucket|pr\b|pull request|merge|branch|gałąź|fix\/|feat\/|candidate\/|sim\/)\b/i.test(lower)
   ) {
     deliveryTargets.add('bitbucket-pr-card');
     deliveryTargets.add('bitbucket-merge-check');
@@ -148,21 +152,21 @@ export function synthesizeExecutionPlanLocally(ctx: IntentPlanningContext): GpuE
   const targetsList = Array.from(deliveryTargets);
 
   const reasoningSteps = [
-    `Zrozumiano intencję NL dla ${ctx.issueKey}: sklasyfikowano zadanie jako "${workloadKind}" na źródle "${sourceRef}".`,
-    `Strategia pakowania: środowisko "${detectedRuntime}" na karcie ${ctx.config.gpuType.toUpperCase()} (${ctx.config.gcpZone}).`,
-    `Zaplanowano zbiór artefaktów [${artifactsList.join(', ')}] oraz wyliczenie metryk: ${calculations.slice(0, 3).join(', ')}.`,
-    `Wynik i werdykt SLA zostaną automatycznie dostarczone na powierzchnie: [${targetsList.join(', ')}].`,
+    `Classified NL intent for ${ctx.issueKey} -> workload "${workloadKind}" targeting ref "${sourceRef}".`,
+    `Selected ephemeral Spot ${ctx.config.gpuType.toUpperCase()} (${ctx.config.gcpZone}, hard TTL ${ttlSeconds}s, est. $${estimatedCostUsd.toFixed(3)}) with runtime "${detectedRuntime}".`,
+    `Scheduled artifact collection [${artifactsList.join(', ')}] and telemetry evaluation against ${ctx.sla.sourceTitle}.`,
+    `Configured verdict & evidence delivery to [${targetsList.join(', ')}].`,
   ];
 
   return {
     intent:
       rawIntent ||
-      `Zweryfikuj ${sourceRef} na scenie "${ctx.sceneName}" względem budżetu SLA z Confluence i zbierz screenshoty oraz telemetrię FPS/VRAM.`,
+      `Verify ${sourceRef} on workload "${ctx.sceneName}" against Confluence GPU SLA thresholds and capture visual/telemetry evidence.`,
     workloadKind,
     packaging: {
       sourceRef,
       detectedRuntime,
-      containerImage: ctx.config.runnerImage,
+      containerImage,
       entrypointCommand,
     },
     requestedArtifacts: artifactsList,
@@ -171,6 +175,8 @@ export function synthesizeExecutionPlanLocally(ctx: IntentPlanningContext): GpuE
     deliveryTargets: targetsList,
     plannerEngine: 'heuristic-agent',
     reasoningSteps,
+    estimatedCostUsd,
+    ttlSeconds,
   };
 }
 
