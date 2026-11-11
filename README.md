@@ -1,22 +1,29 @@
-# FrameGate — Agentic Cloud GPU Orchestrator & Verifier across Jira, Confluence, Bitbucket & Rovo
+# FrameGate — Universal Agentic Cloud GPU Verification & Evidence Runner
 
-> **Codegeist 2026: Build with context. Ship with confidence.**  
-> Express **Natural Language Intents** in **Jira**, **Bitbucket Pull Requests**, **Confluence**, **Rovo Agents**, or **Atlassian MCP** — and let **FrameGate's multi-agent pipeline** automatically decide what container/runtime to package, spin up an ephemeral **Google Cloud GPU (`NVIDIA L4 / T4`)**, generate screenshots, camera flythrough videos, FPS/VRAM telemetry, or CUDA compute metrics, and route verdicts directly back into Atlassian workflow gates and merge checks.
+> **Atlassian Codegeist 2026: Build with context. Ship with confidence.**  
+> Express **Natural Language Intents** (in English or Polish) across **Jira**, **Confluence**, **Bitbucket Pull Requests**, **Rovo Agents**, and **Atlassian MCP** — and let **FrameGate** package your branch onto an ephemeral **Spot GPU (`NVIDIA L4 / T4`)**, generate **pixel-aligned 3D render diffs**, **headless simulation walkthrough videos**, or **CUDA / vLLM latency & throughput benchmarks**, enforce **FinOps & Zero-Zombie TTL guardrails**, and gate **Jira Workflow Transitions** and **Bitbucket PR Merges**.
 
 ---
 
-## Why FrameGate?
+## Key Capabilities
 
-Engineering, 3D/game, rendering, and ML teams plan and review work in **Jira**, **Confluence**, and **Bitbucket**, yet verifying GPU-bound workloads still requires manual local rigs, custom scripts, or idle cloud VMs:
+### 1. Polymorphic Evidence Views Driven by Natural Language Intent
+Instead of forcing every workload into a single dashboard, FrameGate synthesizes a structured `GpuExecutionPlan` and adapts its Jira, Confluence, and Bitbucket UI to the workload automatically:
+- **`3d-scene-benchmark` (Visual Render Diff):** Pixel-aligned Before/After split loupe, SSIM structural divergence (`%`), frame-rate stability (`Avg FPS` & `1% Low`), peak VRAM, and real binary PNG diff attachments uploaded directly to the Jira issue.
+- **`video-flythrough` (Headless Simulation Walkthrough):** 1080p60 NVENC simulation capture (`AMR / LiDAR / Isaac / Vulkan`), interactive timeline scrubber (`0.0s–8.0s`), annotated frame-time spike pins (`29.8 ms`), and 1-click timestamped Jira defect sub-task creation.
+- **`cuda-compute` (CUDA / PyTorch / vLLM Benchmark):** Dedicated ML & compute view (zero game metrics) displaying token throughput (`tok/s`), `p50 / p90 / p95 / p99` decode latency bars against Confluence SLA ceilings, sustained Tensor Core `TFLOPS`, peak allocated VRAM, and `nvidia-smi` stdout logs.
 
-1. **Natural Language Intent -> Autonomous GPU Plan:** Instead of hardcoding bash runners, users write an intent in plain English or Polish (e.g., *"Record a 6s camera flythrough video of Harbor_Night_Rain on build #142 and verify FPS against Confluence SLA"*, or *"Benchmark PyTorch CUDA batch=32 fp16 throughput and p99 latency"*).
-2. **Multi-Agent Architecture (Planner -> Executor -> Gatekeeper):**
-   - **Intent Planner Agent (`Vertex AI Gemini 2.5 Flash` + deterministic offline planner):** Inspects Jira issue context, linked Confluence SLA budgets, and PR metadata to synthesize a structured `GpuExecutionPlan` (container runtime, packaging command, execution command, expected artifacts, numerical metrics, and target Atlassian surfaces).
-   - **On-VM Executor Agent (`gpu-runner/runner.py`):** Decodes `PLAN_JSON_B64` on a Spot GCP GPU VM (`Godot 4 Vulkan`, `Xvfb + FFmpeg NVENC`, or `PyTorch CUDA`), captures `nvidia-smi` telemetry + visual/video/compute artifacts, posts HMAC-signed results to a Forge Webtrigger, and self-terminates (*Zombie Killer*).
-   - **Gatekeeper Agent (`rovo:agent` + native gates):** Evaluates outputs against Confluence SLAs and enforces **Jira Workflow Validators** and **Bitbucket PR Merge Checks**.
-3. **Dual-Mode for Judges & Studios:**
-   - **Demo Sandbox Mode (Zero-Config Default):** Works immediately upon installation—test NL intents, inspect synthesized execution plans, compare Before/After shader frames, preview camera flythrough clips and CUDA metrics, and test workflow/merge gates with zero cloud setup.
-   - **Live BYO-GCP GPU + Gemini Mode:** Paste one GCP Service Account JSON into **Jira Settings -> Apps -> FrameGate GPU Configuration** (stored encrypted in `@forge/kvs` Secret Store) to unlock live **Vertex AI Gemini** planning and **Compute Engine L4/T4 Spot GPU** execution.
+### 2. Enterprise Setup, BYOC Billing & Zero-Zombie FinOps (`jira:adminPage`)
+- **Three Billing Models:**
+  - **BYOC · Customer Cloud (`0%` FrameGate markup):** Spawns ephemeral Spot L4/T4 VMs directly in the customer's GCP project (`~$0.24/hr` Spot). Source code and rendered assets never leave the customer's VPC and GCS lifecycle bucket.
+  - **Evaluation Sandbox (`$0.00`):** Instant zero-credential polymorphic runs for Day-0 onboarding and hackathon evaluation.
+  - **Managed GPU Credits:** Optional workspace-governed prepaid Spot GPU pool.
+- **Zero-Zombie Hardware Safety:** Every Spot VM is launched with GCP Compute Engine hypervisor `scheduling.maxRunDuration` + `instanceTerminationAction: DELETE` + an internal shell TTL watchdog, guaranteeing automatic VM and scratch NVMe deletion even on container hangs.
+- **FinOps Cost Caps & Kill-Switch:** Workspace cycle budget progress bar, hard cap blocker (`100%`), per-run cost ceiling (`$0.35`), spend breakdown by **Jira Project**, pre-flight cost estimate pill (`est. ~$0.011`), and a live fleet table with **`Force Terminate`**.
+
+### 3. Secure Developer Repo Setup (`.framegate.yml` + Zero-Config Auto-Discovery)
+- **Declarative `.framegate.yml` Allowlist:** Maps free-form NL intents onto repository-approved container images and whitelisted CLI flags (`allowFlags`), preventing arbitrary shell injection from untrusted issue/PR text.
+- **Zero-Config Auto-Discovery:** Automatically detects `Dockerfile.gpu`, `bench_*.py`, or `project.godot` on the linked Jira Development branch / Bitbucket PR when `.framegate.yml` is absent.
 
 ---
 
@@ -24,67 +31,22 @@ Engineering, 3D/game, rendering, and ML teams plan and review work in **Jira**, 
 
 | Product | Module | Purpose |
 | :--- | :--- | :--- |
-| **Jira** | `jira:issuePanel` | Interactive **NL Intent Composer**, live Agent Execution Plan preview, Before/After visual diff, video & CUDA compute tabs, 1-click bug sub-task creator |
-| **Jira** | `jira:workflowValidator` | Blocks transitioning issues to **Done** when the latest GPU verification failed or breached Confluence SLA |
-| **Jira** | `jira:adminPage` | Encrypted GCP Service Account setup (`@forge/kvs` secrets), GPU machine type selector, and Bitbucket HMAC Bridge credentials |
-| **Confluence** | `macro` | Live embedded **GPU SLA & Artifact Gate** inside spec pages—parses FPS/VRAM targets from the page and displays live pass/fail status |
-| **Bitbucket Cloud** | `bitbucket:mergeCheck` | Blocks Pull Request merges when GPU verification for the linked Jira issue (`PROJ-123`) fails or regresses |
-| **Bitbucket Cloud** | `bitbucket:repoPullRequestCard` | Displays GPU metrics, artifacts, and an inline **NL Intent Runner** directly on the Bitbucket PR view |
-| **Rovo & MCP** | `rovo:agent` (x2), `rovo:skill`, `rovo:mcp` | `@FrameGate GPU Orchestrator` & `@FrameGate Release Gatekeeper` agents + reusable skill + MCP tools (`orchestrate_gpu_intent`, `run_gpu_benchmark`, `get_gpu_run_report`, `capture_playtest_bug`) |
-
----
-
-## Repository Structure
-
-```text
-codegeist2026/
-├── forge-app/                  # Jira + Confluence + Rovo + MCP Forge app (nodejs22.x, Custom UI React)
-│   ├── manifest.yml            # Issue Panel, Workflow Validator, Admin Page, Confluence Macro, Webtrigger, Rovo & MCP
-│   ├── src/
-│   │   ├── agent/              # Agentic NL Intent Planner (Vertex AI Gemini + multi-lingual heuristic fallback)
-│   │   ├── confluence/         # Confluence SLA budget parser & macro context resolver
-│   │   ├── gcp/                # Google Compute Engine OAuth2 JWT Spot GPU dispatcher (PLAN_JSON_B64)
-│   │   ├── jira/               # Issue context extractor, sub-task creator & Workflow Validator gate
-│   │   ├── sandbox/            # Multi-modal Demo Sandbox synthesizer (screenshots, video, CUDA compute, FPS)
-│   │   └── webtrigger/         # HMAC-SHA256 callback & Bitbucket cross-product bridge
-│   ├── skills/gpu-playtester/  # Reusable rovo:skill package (SKILL.md)
-│   └── static/issue-panel/     # Vite + React Custom UI (Issue Panel, Confluence Macro & Admin views)
-├── bitbucket-app/              # Companion Bitbucket Cloud Forge app (Merge Check + PR Card + Workspace Config)
-│   ├── manifest.yml            # bitbucket:mergeCheck, bitbucket:repoPullRequestCard, workspaceSettingsMenuPage
-│   ├── src/                    # Jira key extractor, HMAC Webtrigger client & PR merge gate evaluator
-│   ├── static/pr-card/         # Custom UI PR card with inline NL Intent dispatch
-│   └── bitbucket-pipelines.example.yml
-├── gpu-runner/                 # Dockerized On-VM Executor Agent for GCP Spot GPUs
-│   ├── Dockerfile              # NVIDIA CUDA/Vulkan runtime + Godot 4 headless + FFmpeg + Python runner
-│   └── runner.py               # Decodes PLAN_JSON_B64, runs 3D/video/CUDA plan, samples nvidia-smi & posts HMAC callback
-├── infra/
-│   ├── setup-gcp.sh            # gcloud setup script for Service Account, Artifact Registry & GPU quota check
-│   └── deploy-local.sh         # Optional non-interactive Forge deploy helper
-└── .github/workflows/          # Automated CI (tests + UI builds) & non-interactive Forge deployment workflows
-```
+| **Jira** | `jira:issuePanel` | Clean Empty State + **NL Intent Composer**, pre-flight Spot cost pill, `.framegate.yml` & Execution Plan drawers, 3 polymorphic evidence views, binary Jira attachments, 1-click sub-task creator |
+| **Jira** | `jira:workflowValidator` | `FrameGate GPU Quality Gate` — blocks transitioning issues to **Done** when unverified or when SLA / p99 / FPS thresholds fail |
+| **Jira** | `jira:adminPage` | `FrameGate Compute & FinOps` — BYOC / Sandbox / Managed billing selector, IAM & GPU quota verifier, per-project spend table, TTL guardrails & fleet kill-switch |
+| **Confluence** | `macro` | `FrameGate GPU SLA` — parses `FPS`, `1% Low`, `p99 ms`, and `VRAM GB` directly from engineering spec tables and displays live Jira verification status |
+| **Bitbucket Cloud** | `bitbucket:mergeCheck` | Blocks Pull Request merges when GPU verification for the linked Jira issue (`ENG-142`) fails Confluence SLA |
+| **Bitbucket Cloud** | `bitbucket:repoPullRequestCard` | Inline polymorphic GPU telemetry card & NL Intent runner directly on Bitbucket Pull Requests |
+| **Rovo & MCP** | `rovo:agent` (x2), `rovo:skill`, `rovo:mcp` | `FrameGate GPU Orchestrator` & `FrameGate Release Gatekeeper` + MCP tools (`orchestrate-gpu-intent-action`, `run-gpu-benchmark-action`, `get-gpu-report-action`, `capture-playtest-bug-action`) |
 
 ---
 
 ## Quickstart
 
-### 1. Build & Run Tests Locally
 ```bash
-# Jira + Confluence + Rovo app
-cd forge-app && npm install && npm run build:ui && npm test
+# Jira + Confluence + Rovo + MCP Forge app
+cd forge-app && npm install && npm run build:ui && npm run typecheck && npm test
 
 # Bitbucket Cloud companion app
-cd ../bitbucket-app && npm install && npm run build:ui && npm test
+cd ../bitbucket-app && npm install && npm run build:ui && npm run typecheck && npm test
 ```
-
-### 2. Automated Cloud Deployment via GitHub Actions
-Configure repository secrets in GitHub (`Settings -> Secrets and variables -> Actions`):
-- `FORGE_EMAIL` — your Atlassian account email
-- `FORGE_API_TOKEN` — an Atlassian API token
-
-Run **Forge Deploy & Provision** from the **Actions** tab to automatically validate manifests, register App IDs, and deploy/install `forge-app` (Jira + Confluence + Rovo) and optionally `bitbucket-app` (Bitbucket Cloud).
-
-### 3. Enable Live GCP GPU + Vertex AI Gemini Mode (Optional)
-```bash
-./infra/setup-gcp.sh <YOUR_GCP_PROJECT_ID> europe-west4
-```
-Paste the Service Account JSON into **Jira Settings -> Apps -> FrameGate GPU Configuration** to switch from Demo Sandbox Mode to Live GCP GPU + Gemini Mode.
