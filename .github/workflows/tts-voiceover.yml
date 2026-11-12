@@ -1,0 +1,23 @@
+name: Synthesize Studio Voiceover (ElevenLabs)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Synthesize ElevenLabs Commercial Clips
+        env:
+          ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+        run: python3 scripts/generate_elevenlabs_vo.py tts-artifacts
+
+      - name: Upload Synthesized Studio Voiceover Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: framegate-elevenlabs-vo
+          path: tts-artifacts/
+          retention-days: 5
