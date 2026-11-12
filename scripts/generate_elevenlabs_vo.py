@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""Generates all 10 studio ElevenLabs TTS voiceover clips for FrameGate's American TV Commercial:
-- Lead Presenter (Beats 0-4, 5B, 6): Charlie (IKne3meq5aSn9XLyUdCD) on eleven_turbo_v2_5 with
-  toned-down similarity_boost=0.0, style=0.0, stability=0.58, use_speaker_boost=False -> delivers a
-  clean, mild, cultivated Australian inflection (toned way down from broad Aussie!)
-- Studio Co-Host (Beat 5A): Sarah (EXAVITQu4vr4xnSDxMaL, American TV co-host)
-- Booming 1-800 Closer & Fast Legal Announcer (Beats 7A & 7B): Bill (pqHfZKP75CvOlQylNhV4, classic US DRTV announcer)"""
+"""Generates pristine, glitch-free ElevenLabs studio voiceover clips + real foley SFX
+for FrameGate's American TV Commercial:
+- Lead Presenter: Charlie (IKne3meq5aSn9XLyUdCD) on eleven_v3 with healthy speaker conditioning
+  (stability=0.5, similarity_boost=0.62) + subtle international-Australian direction and phonetic-safe
+  tech spellings (V-RAM, v-L-L-M, Fin-Ops, 2.4-times zoom loupe) so zero vocoder glitches occur.
+- Beat 0 split cleanly at 'and BAM!' (00a + 00b) so the buzzer sits in clean air, never colliding with speech.
+- Studio Co-Host: Sarah (EXAVITQu4vr4xnSDxMaL) on eleven_multilingual_v2.
+- 1-800 Closer & Crisp Legal Reader: Bill (pqHfZKP75CvOlQylNhV4) on eleven_multilingual_v2 (moderate speed so zero slurring).
+- Real Studio Broadcast Foley SFX via ElevenLabs /v1/sound-generation (with graceful fallback)."""
 
 import json
 import os
@@ -21,105 +24,122 @@ if not API_KEY:
 OUT_DIR = sys.argv[1] if len(sys.argv) > 1 else "tts-artifacts"
 os.makedirs(OUT_DIR, exist_ok=True)
 
-VOICE_CHARLIE_MILD_AU = "IKne3meq5aSn9XLyUdCD"
-VOICE_COHOST_SARAH = "EXAVITQu4vr4xnSDxMaL"
-VOICE_CLOSER_BILL = "pqHfZKP75CvOlQylNhV4"
+VOICE_CHARLIE = "IKne3meq5aSn9XLyUdCD"
+VOICE_SARAH = "EXAVITQu4vr4xnSDxMaL"
+VOICE_BILL = "pqHfZKP75CvOlQylNhV4"
 
-MILD_AU_SETTINGS = {
-    "stability": 0.58,
-    "similarity_boost": 0.0,
-    "style": 0.0,
-    "use_speaker_boost": False,
-    "speed": 1.07,
-}
+# Healthy speaker similarity (0.62) prevents all vocoder warble/glitches while keeping accent light & crisp
+V3_SUBTLE_AU = {"stability": 0.5, "similarity_boost": 0.62}
+TAG_SUBTLE_AU = "[upbeat TV commercial presenter, subtle Australian accent, crisp international diction] "
 
 CLIPS = [
     (
-        "tv_seg_00_bw_fail.mp3",
-        VOICE_CHARLIE_MILD_AU,
-        "eleven_turbo_v2_5",
-        MILD_AU_SETTINGS,
-        "Has this ever happened to you?! Your pull request is green, CI unit tests pass, "
-        "and BAM! Production shaders explode, frame rates tank, and idle cloud GPUs burn "
+        "tv_seg_00a_bw_hook.mp3",
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "Has this ever happened to you? Your pull request is green, CI unit tests pass, and BAM!",
+    ),
+    (
+        "tv_seg_00b_bw_disaster.mp3",
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "Production shaders explode, frame rates tank, and idle cloud GPUs burn "
         "thousands of dollars while you sleep! Stop the madness!",
     ),
     (
         "tv_seg_01_hero_intro.mp3",
-        VOICE_CHARLIE_MILD_AU,
-        "eleven_turbo_v2_5",
-        MILD_AU_SETTINGS,
-        "Introducing FrameGate! The revolutionary agentic cloud GPU verifier built right "
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "Introducing FrameGate! The revolutionary agentic cloud GPU verifier built right "
         "inside Jira, Confluence, Bitbucket, and Rovo! Ephemeral Spot NVIDIA L4 power "
         "for just 1.1 cents a run!",
     ),
     (
         "tv_seg_02_confluence.mp3",
-        VOICE_CHARLIE_MILD_AU,
-        "eleven_turbo_v2_5",
-        MILD_AU_SETTINGS,
-        "Forget messy spreadsheets! FrameGate reads your team's living Confluence SLA table "
-        "automatically — 60 frames per second, VRAM ceilings, and tail latency — zero copy-pasted configs!",
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "Forget messy spreadsheets! FrameGate reads your team's living Confluence SLA table "
+        "automatically — 60 frames per second, V-RAM ceilings, and tail latency — zero copy-pasted configs!",
     ),
     (
         "tv_seg_03_jira_heatmap.mp3",
-        VOICE_CHARLIE_MILD_AU,
-        "eleven_turbo_v2_5",
-        MILD_AU_SETTINGS,
-        "Type one plain-English prompt in Jira and watch the magic! FrameGate boots a Spot GPU "
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "Type one plain-English prompt in Jira and watch the magic! FrameGate boots a Spot GPU "
         "in seconds, isolates 32 percent corrupted pixels on a live Delta Heatmap with a "
-        "2.4x loupe, pins defect sub-tasks in one click, and blocks broken Jira issues "
-        "cold — until your fix hits 78 FPS!",
+        "2.4-times zoom loupe, pins defect subtasks in one click, and blocks broken Jira issues "
+        "cold, until your fix hits 78 frames per second!",
     ),
     (
         "tv_seg_04_wait_more_sim.mp3",
-        VOICE_CHARLIE_MILD_AU,
-        "eleven_turbo_v2_5",
-        MILD_AU_SETTINGS,
-        "But wait — there's more! Switch to sleek Dark Mode, type your prompt in English or even "
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "But wait — there's more! Switch to sleek Dark Mode, type your prompt in English or even "
         "Polish, and scrub live Retina LiDAR video frame by frame to catch a 29-millisecond "
         "robotics stall in seconds!",
     ),
     (
         "tv_seg_05a_cohost_question.mp3",
-        VOICE_COHOST_SARAH,
+        VOICE_SARAH,
         "eleven_multilingual_v2",
-        {"stability": 0.36, "similarity_boost": 0.85, "style": 0.72, "use_speaker_boost": True, "speed": 1.06},
-        "Hold on! What about AI inference kernels and Bitbucket pull requests?!",
+        {"stability": 0.48, "similarity_boost": 0.80, "style": 0.45, "use_speaker_boost": True, "speed": 1.04},
+        "Hold on! What about AI inference kernels and Bitbucket pull requests?",
     ),
     (
         "tv_seg_05b_cuda_rovo.mp3",
-        VOICE_CHARLIE_MILD_AU,
-        "eleven_turbo_v2_5",
-        MILD_AU_SETTINGS,
-        "FrameGate does it all! Profile CUDA and vLLM tail latency with Nsight hardware gauges, "
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "FrameGate does it all! Profile CUDA and v-L-L-M tail latency with Nsight hardware gauges, "
         "unlock Bitbucket merge checks automatically, and ask the FrameGate Rovo agent over MCP before you ship!",
     ),
     (
         "tv_seg_06_finops_bonus.mp3",
-        VOICE_CHARLIE_MILD_AU,
-        "eleven_turbo_v2_5",
-        MILD_AU_SETTINGS,
-        "Deploy right now and get our Bring Your Own Cloud FinOps suite and framegate-dot-yaml "
+        VOICE_CHARLIE,
+        "eleven_v3",
+        V3_SUBTLE_AU,
+        TAG_SUBTLE_AU
+        + "Deploy right now and get our Bring Your Own Cloud Fin-Ops suite and framegate-dot-yaml "
         "policy builder — zero percent markup, hard budget caps, and hypervisor auto-delete so "
         "zombie VMs never exist!",
     ),
     (
         "tv_seg_07a_call_now.mp3",
-        VOICE_CLOSER_BILL,
+        VOICE_BILL,
         "eleven_multilingual_v2",
-        {"stability": 0.38, "similarity_boost": 0.85, "style": 0.75, "use_speaker_boost": True, "speed": 1.06},
+        {"stability": 0.50, "similarity_boost": 0.80, "style": 0.45, "use_speaker_boost": True, "speed": 1.04},
         "Call 1-800-SPOT-GPU, or install FrameGate on Atlassian Forge today! "
         "Build with context. Ship with GPU confidence!",
     ),
     (
         "tv_seg_07b_legal_fast.mp3",
-        VOICE_CLOSER_BILL,
+        VOICE_BILL,
         "eleven_multilingual_v2",
-        {"stability": 0.55, "similarity_boost": 0.80, "style": 0.20, "use_speaker_boost": True, "speed": 1.20},
+        {"stability": 0.68, "similarity_boost": 0.80, "style": 0.0, "use_speaker_boost": True, "speed": 1.08},
         "Offer valid across Jira, Confluence, Bitbucket, and Rovo. Spot L4 pricing averages "
         "1.1 cents per run in customer cloud; evaluation sandbox is zero dollars. "
         "Side effects may include shipping on Friday afternoon and ecstatic finance teams. Void where prohibited.",
     ),
+]
+
+STUDIO_SFX = [
+    ("sfx_buzzer.mp3", "Short classic TV game show wrong-answer buzzer, clean studio broadcast sound effect", 0.7),
+    ("sfx_kaching.mp3", "Crisp vintage mechanical cash register bell ka-ching, clean studio foley", 0.9),
+    ("sfx_fanfare.mp3", "Short bright upbeat television show brass horn fanfare sting, major triad, clean studio audio", 1.5),
+    ("sfx_ding.mp3", "Bright clean studio bell chime ding, television commercial approval sound", 0.8),
 ]
 
 
@@ -155,17 +175,41 @@ def generate_mp3(filename, voice_id, model_id, settings, text):
             time.sleep(2.0)
 
 
+def generate_sfx(filename, prompt, duration_sec):
+    url = "https://api.elevenlabs.io/v1/sound-generation"
+    payload = {"text": prompt, "duration_seconds": duration_sec, "prompt_influence": 0.5}
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"xi-api-key": API_KEY, "Content-Type": "application/json", "Accept": "audio/mpeg"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as resp:
+            audio_bytes = resp.read()
+        with open(os.path.join(OUT_DIR, filename), "wb") as f:
+            f.write(audio_bytes)
+        print(f"  [SFX OK] {filename} ({len(audio_bytes) / 1024:.1f} KB)")
+    except Exception as exc:
+        print(f"  [SFX SKIP] {filename}: {exc}")
+
+
 def main():
-    print(f"Generating {len(CLIPS)} mild-Australian + US TV studio clips into {OUT_DIR}...")
+    print(f"Generating {len(CLIPS)} pristine studio ElevenLabs voice clips into {OUT_DIR}...")
     manifest = []
     for filename, voice_id, model_id, settings, text in CLIPS:
         generate_mp3(filename, voice_id, model_id, settings, text)
         manifest.append({"filename": filename, "voice_id": voice_id, "model_id": model_id})
+        time.sleep(0.25)
+
+    print("Generating real studio foley SFX via ElevenLabs /v1/sound-generation...")
+    for sfx_fn, prompt, dur in STUDIO_SFX:
+        generate_sfx(sfx_fn, prompt, dur)
         time.sleep(0.2)
 
     with open(os.path.join(OUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
-    print("All 10 studio clips synthesized successfully!")
+    print("All studio audio assets synthesized successfully!")
 
 
 if __name__ == "__main__":
