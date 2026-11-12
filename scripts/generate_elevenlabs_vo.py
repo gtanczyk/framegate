@@ -103,7 +103,7 @@ CLIPS = [
         "eleven_v3",
         V3_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "FrameGate does it all! Profile CUDA and v-L-L-M tail latency with Nsight hardware gauges, "
+        + "Yes — FrameGate does it all! Profile CUDA and PyTorch tail latency with Nsight hardware gauges, "
         "unlock Bitbucket merge checks automatically, and ask the FrameGate Rovo agent over MCP before you ship!",
     ),
     (
@@ -195,21 +195,24 @@ def generate_sfx(filename, prompt, duration_sec):
 
 
 def main():
-    print(f"Generating {len(CLIPS)} pristine studio ElevenLabs voice clips into {OUT_DIR}...")
+    only_clip = os.environ.get("ONLY_CLIP", "").strip()
+    selected = [c for c in CLIPS if not only_clip or c[0] == only_clip]
+    print(f"Generating {len(selected)} pristine studio ElevenLabs voice clip(s) into {OUT_DIR}...")
     manifest = []
-    for filename, voice_id, model_id, settings, text in CLIPS:
+    for filename, voice_id, model_id, settings, text in selected:
         generate_mp3(filename, voice_id, model_id, settings, text)
         manifest.append({"filename": filename, "voice_id": voice_id, "model_id": model_id})
         time.sleep(0.25)
 
-    print("Generating real studio foley SFX via ElevenLabs /v1/sound-generation...")
-    for sfx_fn, prompt, dur in STUDIO_SFX:
-        generate_sfx(sfx_fn, prompt, dur)
-        time.sleep(0.2)
+    if not only_clip:
+        print("Generating real studio foley SFX via ElevenLabs /v1/sound-generation...")
+        for sfx_fn, prompt, dur in STUDIO_SFX:
+            generate_sfx(sfx_fn, prompt, dur)
+            time.sleep(0.2)
 
     with open(os.path.join(OUT_DIR, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
-    print("All studio audio assets synthesized successfully!")
+    print("All requested studio audio assets synthesized successfully!")
 
 
 if __name__ == "__main__":

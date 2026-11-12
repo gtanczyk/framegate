@@ -2,6 +2,11 @@ name: Synthesize Studio Voiceover (ElevenLabs)
 
 on:
   workflow_dispatch:
+    inputs:
+      only_clip:
+        description: "Optional single filename to synthesize (leave empty for all)"
+        required: false
+        default: ""
 
 jobs:
   tts:
@@ -13,6 +18,7 @@ jobs:
       - name: Synthesize ElevenLabs Commercial Clips
         env:
           ELEVENLABS_API_KEY: ${{ secrets.ELEVENLABS_API_KEY }}
+          ONLY_CLIP: ${{ inputs.only_clip }}
         run: python3 scripts/generate_elevenlabs_vo.py tts-artifacts
 
       - name: Upload Synthesized Studio Voiceover Artifact
