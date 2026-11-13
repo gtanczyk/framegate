@@ -1,9 +1,8 @@
 import Resolver from '@forge/resolver';
+import { AsyncEvent, Queue } from '@forge/events';
+import { randomBytes } from 'node:crypto';
 import { webTrigger } from '@forge/api';
-import {
-  synthesizeExecutionPlanLocally,
-  synthesizeGpuExecutionPlan,
-} from './agent/intentPlanner';
+import { synthesizeGpuExecutionPlan } from './agent/intentPlanner';
 import {
   resolveConfluencePageSlaAndIssue,
   resolveIssuePerformanceSla,
@@ -16,17 +15,19 @@ import {
 import {
   createPlaytestBugInJira,
   postBenchmarkCommentToJira,
+  readAttachmentAsDataUrl,
   uploadArtifactsToJiraIssue,
 } from './jira/jiraHelpers';
 import { evaluateWorkflowTransitionGate } from './jira/workflowValidator';
 import { createSandboxBenchmarkRun } from './sandbox/demoRuns';
 import {
-  addSprintSpendUsd,
   clearIssueRuns,
   getGcpServiceAccountSecret,
   getGpuConfig,
   getIssueRuns,
   getOrCreateCallbackSecret,
+  getProjectRepoToken,
+  plannerRegistry,
   getProjectSpendBreakdown,
   getRecentFleetRuns,
   getSprintSpendUsd,
@@ -39,16 +40,45 @@ import { handleGpuTelemetryWebtrigger, WebtriggerRequest } from './webtrigger/ca
 
 const resolver = new Resolver();
 
+type OriginSurface = 'jira' | 'confluence' | 'bitbucket' | 'rovo' | 'mcp';
+
+interface QueuedRun extends Record<string, unknown> {
+  runId: string;
+  issueKey: string;
+  buildId?: string;
+  intent: string;
+  originSurface: OriginSurface;
+  postComment: boolean;
+}
+
+const PLAN_QUEUE_KEY = 'framegate-plan-queue';
+const planQueue = new Queue<QueuedRun>({ key: PLAN_QUEUE_KEY });
+
+/**
+ * Accepts a GPU run request. Guardrails are checked synchronously; planning (Claude Managed
+ * Agent) and VM dispatch take longer than a Forge resolver may run, so they continue in the
+ * `framegate-plan-queue` consumer while the run is shown as RUNNING / planning.
+ */
 async function executeGpuRunForIssue(params: {
   issueKey: string;
   buildId?: string;
   intent?: string;
-  originSurface?: 'jira' | 'confluence' | 'bitbucket' | 'rovo' | 'mcp';
+  originSurface?: OriginSurface;
   postComment?: boolean;
 }): Promise<{ run: GpuBenchmarkRun; runs: GpuBenchmarkRun[]; sprintSpendUsd: number }> {
-  const { issueKey, intent, originSurface = 'jira', postComment = true } = params;
+  const { issueKey, originSurface = 'jira', postComment = true } = params;
   const normalizedKey = issueKey.trim().toUpperCase();
-  const [{ sla, sceneName }, config, currentSpend, saSecret, recentFleet] = await Promise.all([
+  const intent = (params.intent || '').trim();
+  if (!intent) {
+    throw new Error('Describe what to verify on the GPU (the intent is empty).');
+  }
+  if (!process.env.ANTHROPIC_API_KEY?.trim()) {
+    throw new Error(
+      'ANTHROPIC_API_KEY is not configured. The intent planner runs on a Claude Managed Agent; set the key with `forge variables set --encrypt ANTHROPIC_API_KEY <key>` and redeploy.'
+    );
+  }
+
+  const [{ sceneName }, config, currentSpend, saSecret, recentFleet] = await Promise.all([
     resolveIssuePerformanceSla(normalizedKey),
     getGpuConfig(),
     getSprintSpendUsd(),
@@ -72,100 +102,167 @@ async function executeGpuRunForIssue(params: {
     );
   }
 
-  const plan = await synthesizeGpuExecutionPlan({
-    intent:
-      intent ||
-      `Verify ${params.buildId || 'candidate/head'} on "${sceneName}" against Confluence GPU SLA and collect visual/telemetry evidence`,
-    issueKey: normalizedKey,
-    buildId: params.buildId,
-    sceneName,
-    sla,
-    config,
-    originSurface,
-    serviceAccountRaw: saSecret,
-  });
-
-  const maxPerRun = config.maxCostPerRunUsd ?? 0.35;
-  if ((plan.estimatedCostUsd ?? 0.012) > maxPerRun) {
+  if (config.mode === 'gcp' && (!saSecret || !config.gcpProjectId)) {
     throw new Error(
-      `Estimated run cost ($${(plan.estimatedCostUsd ?? 0.012).toFixed(3)}) exceeds per-run FinOps ceiling ($${maxPerRun.toFixed(2)}).`
+      'BYOC Customer Cloud mode is enabled, but GCP Project ID or Service Account JSON key is missing in FrameGate Compute & FinOps.'
     );
   }
 
-  const resolvedBuildId = plan.packaging.sourceRef;
-
-  if (config.mode === 'gcp') {
-    if (!saSecret || !config.gcpProjectId) {
-      throw new Error(
-        'BYOC Customer Cloud mode is enabled, but GCP Project ID or Service Account JSON key is missing in FrameGate Compute & FinOps.'
-      );
-    }
-
-    const runId = `run-${Date.now().toString(36)}`;
-    const [callbackUrl, callbackSecret] = await Promise.all([
-      webTrigger.getUrl('gpu-telemetry-callback'),
-      getOrCreateCallbackSecret(),
-    ]);
-
-    const { instanceName } = await dispatchGcpSpotGpuRun({
-      config,
-      serviceAccountRaw: saSecret,
-      runId,
-      issueKey: normalizedKey,
-      buildId: resolvedBuildId,
-      sceneName,
-      callbackUrl,
-      callbackSecret,
-      plan,
-    });
-
-    const pendingRun: GpuBenchmarkRun = {
-      runId,
-      issueKey: normalizedKey,
-      buildId: resolvedBuildId,
-      sceneName,
-      intent: plan.intent,
-      plan,
-      mode: 'gcp',
-      gpuModel: `${config.gpuType.toUpperCase()} (${config.gcpZone} · Spot)`,
-      status: 'RUNNING',
-      avgFps: 0,
-      onePercentLowFps: 0,
-      peakVramGb: 0,
-      shaderErrors: 0,
-      durationSec: 0,
-      estimatedCostUsd: plan.estimatedCostUsd ?? 0.012,
-      fpsSeries: [],
-      summary: `Provisioned ephemeral Spot instance ${instanceName} (hard TTL ${plan.ttlSeconds ?? config.defaultTtlMinutes * 60}s) with "${plan.packaging.detectedRuntime}". Collecting [${plan.requestedArtifacts.join(', ')}]...`,
-      vmInstanceName: instanceName,
-      vmTerminated: false,
-      createdAt: new Date().toISOString(),
-    };
-
-    const runs = await saveIssueRun(normalizedKey, pendingRun);
-    return { run: pendingRun, runs, sprintSpendUsd: currentSpend };
-  }
-
-  // Evaluation Sandbox Mode — executes synthesized NL plan immediately & attaches real PNG/JSON evidence to Jira
-  const sandboxRun = createSandboxBenchmarkRun({
+  const runId = `run-${Date.now().toString(36)}-${randomBytes(2).toString('hex')}`;
+  const pendingRun: GpuBenchmarkRun = {
+    runId,
     issueKey: normalizedKey,
-    buildId: resolvedBuildId,
+    buildId: params.buildId?.trim() || 'candidate/head',
     sceneName,
-    sla,
-    intent: plan.intent,
-    plan,
+    intent,
+    mode: config.mode,
+    simulated: config.mode !== 'gcp' ? true : undefined,
+    gpuModel: config.mode === 'gcp' ? `${config.gpuType.toUpperCase()} (${config.gcpZone} · Spot, pending)` : 'Evaluation Sandbox (no GPU)',
+    status: 'RUNNING',
+    phase: 'planning',
+    avgFps: 0,
+    onePercentLowFps: 0,
+    peakVramGb: 0,
+    shaderErrors: 0,
+    durationSec: 0,
+    estimatedCostUsd: 0,
+    fpsSeries: [],
+    summary: 'Planning the run with the Claude managed agent...',
+    // No VM exists yet; the concurrency guard only counts runs with a live VM.
+    vmTerminated: true,
+    createdAt: new Date().toISOString(),
+  };
+  const runs = await saveIssueRun(normalizedKey, pendingRun);
+
+  await planQueue.push({
+    body: {
+      runId,
+      issueKey: normalizedKey,
+      buildId: params.buildId?.trim() || undefined,
+      intent,
+      originSurface,
+      postComment,
+    },
   });
 
-  if (sandboxRun.artifacts && sandboxRun.artifacts.length > 0) {
-    sandboxRun.artifacts = await uploadArtifactsToJiraIssue(normalizedKey, sandboxRun.artifacts);
-  }
+  return { run: pendingRun, runs, sprintSpendUsd: currentSpend };
+}
 
-  const runs = await saveIssueRun(normalizedKey, sandboxRun);
-  const sprintSpendUsd = await addSprintSpendUsd(sandboxRun.estimatedCostUsd, normalizedKey);
-  if (postComment) {
-    await postBenchmarkCommentToJira(normalizedKey, sandboxRun);
+/** Marks a queued run as failed so the gate blocks with the real reason. */
+async function failQueuedRun(issueKey: string, runId: string, message: string): Promise<void> {
+  const existing = (await getIssueRuns(issueKey)).find((r) => r.runId === runId);
+  if (!existing) return;
+  await saveIssueRun(issueKey, {
+    ...existing,
+    status: 'BLOCK',
+    phase: undefined,
+    error: message,
+    summary: `BLOCKED — ${existing.buildId} could not be verified: ${message}`,
+    vmTerminated: true,
+    completedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Queue consumer: plans the run on the managed agent, then dispatches the GPU VM
+ * (or produces a simulated Evaluation Sandbox result).
+ */
+export async function planAndDispatchFn(event: AsyncEvent<QueuedRun>) {
+  const job = event.body;
+  const { issueKey, runId } = job;
+  try {
+    const [{ sla, sceneName }, config, saSecret, projectRepoToken, existingRuns] = await Promise.all([
+      resolveIssuePerformanceSla(issueKey),
+      getGpuConfig(),
+      getGcpServiceAccountSecret(),
+      getProjectRepoToken(),
+      getIssueRuns(issueKey),
+    ]);
+    const pending = existingRuns.find((r) => r.runId === runId);
+    if (!pending || pending.status !== 'RUNNING') {
+      return; // cleared or force-stopped while queued
+    }
+
+    const plan = await synthesizeGpuExecutionPlan(
+      {
+        intent: job.intent,
+        issueKey,
+        buildId: job.buildId,
+        sceneName,
+        sla,
+        config,
+        originSurface: job.originSurface,
+        projectRepoToken,
+      },
+      { registry: plannerRegistry }
+    );
+
+    const maxPerRun = config.maxCostPerRunUsd ?? 0.35;
+    if ((plan.estimatedCostUsd ?? 0) > maxPerRun) {
+      throw new Error(
+        `Estimated run cost ($${(plan.estimatedCostUsd ?? 0).toFixed(3)}) exceeds per-run FinOps ceiling ($${maxPerRun.toFixed(2)}).`
+      );
+    }
+    const resolvedBuildId = plan.packaging.sourceRef;
+
+    if (config.mode === 'gcp') {
+      if (!saSecret || !config.gcpProjectId) {
+        throw new Error('GCP Project ID or Service Account JSON key is missing.');
+      }
+      const [callbackUrl, callbackSecret] = await Promise.all([
+        webTrigger.getUrl('gpu-telemetry-callback'),
+        getOrCreateCallbackSecret(),
+      ]);
+      const { instanceName } = await dispatchGcpSpotGpuRun({
+        config,
+        serviceAccountRaw: saSecret,
+        runId,
+        issueKey,
+        buildId: resolvedBuildId,
+        sceneName,
+        callbackUrl,
+        callbackSecret,
+        plan,
+        projectRepoToken,
+      });
+      await saveIssueRun(issueKey, {
+        ...pending,
+        buildId: resolvedBuildId,
+        plan,
+        phase: 'executing',
+        estimatedCostUsd: plan.estimatedCostUsd ?? 0,
+        summary: `Provisioned ephemeral Spot instance ${instanceName} (hard TTL ${plan.ttlSeconds ?? config.defaultTtlMinutes * 60}s). Source: ${config.projectRepoUrl ? `${config.projectRepoUrl} @ ${resolvedBuildId}` : 'bundled sample project (no project repository configured)'}. Collecting [${plan.requestedArtifacts.join(', ')}]...`,
+        vmInstanceName: instanceName,
+        vmTerminated: false,
+      });
+      return;
+    }
+
+    // Evaluation Sandbox: the plan is real (managed agent), the results are simulated and
+    // labelled as such. No GPU is used and nothing is charged.
+    const sandboxRun = createSandboxBenchmarkRun({
+      issueKey,
+      buildId: resolvedBuildId,
+      sceneName,
+      sla,
+      intent: plan.intent,
+      plan,
+    });
+    sandboxRun.runId = runId;
+    sandboxRun.estimatedCostUsd = 0;
+    sandboxRun.createdAt = pending.createdAt;
+    if (sandboxRun.artifacts && sandboxRun.artifacts.length > 0) {
+      sandboxRun.artifacts = await uploadArtifactsToJiraIssue(issueKey, sandboxRun.artifacts);
+    }
+    await saveIssueRun(issueKey, sandboxRun);
+    if (job.postComment) {
+      await postBenchmarkCommentToJira(issueKey, sandboxRun);
+    }
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`[FrameGate] Run ${runId} on ${issueKey} failed before execution: ${message}`);
+    await failQueuedRun(issueKey, runId, message.slice(0, 600));
   }
-  return { run: sandboxRun, runs, sprintSpendUsd };
 }
 
 resolver.define('getIssueDashboard', async ({ payload, context }) => {
@@ -207,29 +304,42 @@ resolver.define('clearIssueRuns', async ({ payload, context }) => {
   return { ok: true, runs: [] };
 });
 
-resolver.define('previewIntentPlan', async ({ payload, context }) => {
-  const p = (payload || {}) as { issueKey?: string; buildId?: string; intent?: string };
+/**
+ * Returns the real baseline / candidate / diff renders (and clip) of a run as data: URLs.
+ * Only attachments recorded on that run can be read.
+ */
+resolver.define('getRunEvidence', async ({ payload, context }) => {
+  const p = (payload || {}) as { issueKey?: string; runId?: string };
   const issueKey = (
     p.issueKey ||
     (context as { extension?: { issue?: { key?: string } } })?.extension?.issue?.key ||
-    'ENG-142'
+    ''
   )
     .trim()
     .toUpperCase();
-  const [{ sla, sceneName }, config] = await Promise.all([
-    resolveIssuePerformanceSla(issueKey),
-    getGpuConfig(),
-  ]);
-  const plan = synthesizeExecutionPlanLocally({
-    intent: p.intent || '',
-    issueKey,
-    buildId: p.buildId,
-    sceneName,
-    sla,
-    config,
-    originSurface: 'jira',
-  });
-  return { plan };
+  const run = (await getIssueRuns(issueKey)).find((r) => r.runId === p.runId);
+  const evidence: Record<string, string> = {};
+  if (!run) return { evidence };
+  await Promise.all(
+    (run.artifacts || [])
+      .filter(
+        (a) =>
+          a.jiraAttachmentId &&
+          a.role &&
+          (a.kind === 'screenshots' || a.kind === 'video') &&
+          /^(image\/(png|jpeg)|video\/mp4)$/.test(a.mimeType)
+      )
+      .map(async (a) => {
+        const key = a.kind === 'video' ? 'video' : (a.role as string);
+        const url = await readAttachmentAsDataUrl(
+          a.jiraAttachmentId as string,
+          a.mimeType,
+          a.kind === 'video' ? 3_000_000 : 1_500_000
+        );
+        if (url) evidence[key] = url;
+      })
+  );
+  return { evidence };
 });
 
 resolver.define('getConfluenceMacroData', async ({ payload, context }) => {
@@ -362,12 +472,13 @@ resolver.define('getAdminConfig', async () => {
 });
 
 resolver.define('saveAdminConfig', async ({ payload }) => {
-  const { config, serviceAccountJson } = (payload || {}) as {
+  const { config, serviceAccountJson, projectRepoToken } = (payload || {}) as {
     config: Partial<GpuConfig>;
     serviceAccountJson?: string;
+    projectRepoToken?: string;
   };
   const [saved, callbackSecret] = await Promise.all([
-    saveGpuConfig(config, serviceAccountJson),
+    saveGpuConfig(config, serviceAccountJson, projectRepoToken),
     getOrCreateCallbackSecret(),
   ]);
   let webtriggerUrl = '';
@@ -476,25 +587,18 @@ export async function orchestrateIntentFn(payload: {
     buildId: payload?.buildId,
     intent:
       payload?.intent ||
-      `Run Cloud GPU verification for ${issueKey}, collect visual/compute artifacts, and evaluate Confluence SLA compliance`,
+      `Run Cloud GPU verification for ${issueKey}${payload?.buildId ? ` on ${payload.buildId}` : ''} and evaluate SLA compliance`,
     originSurface: 'rovo',
     postComment: true,
   });
+  // Planning and execution are asynchronous; the verdict is read with get-gpu-report-action.
   return {
     issueKey,
-    buildId: result.run.buildId,
+    runId: result.run.runId,
     status: result.run.status,
-    workloadKind: result.run.plan?.workloadKind,
-    packaging: result.run.plan?.packaging,
-    requestedArtifacts: result.run.plan?.requestedArtifacts,
-    deliveryTargets: result.run.plan?.deliveryTargets,
-    artifacts: result.run.artifacts,
-    computeResults: result.run.computeResults,
-    avgFps: result.run.avgFps,
-    onePercentLowFps: result.run.onePercentLowFps,
-    peakVramGb: result.run.peakVramGb,
-    estimatedCostUsd: result.run.estimatedCostUsd,
-    summary: result.run.summary,
+    phase: result.run.phase,
+    summary:
+      'Run accepted. A Claude managed agent is planning it, then it executes on the GPU. Call get-gpu-report-action for this issue in a few minutes to read the verdict and evidence.',
   };
 }
 

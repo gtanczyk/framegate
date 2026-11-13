@@ -34,5 +34,8 @@ jobs:
           npm run typecheck
           npm test
 
-      - name: Validate Python On-VM GPU Executor Agent syntax
-        run: python3 -m py_compile gpu-runner/runner.py
+      - name: GPU runner unit tests (frame stats, render diff, .framegate.yml)
+        run: |
+          python3 -m pip install --quiet pillow numpy pyyaml
+          python3 -m py_compile gpu-runner/runner.py
+          python3 -m unittest discover -s gpu-runner/tests -v

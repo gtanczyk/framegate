@@ -1,7 +1,8 @@
 import { resolveIssuePerformanceSla } from '../confluence/slaParser';
 import { verifyCallbackSignature } from '../gcp/computeClient';
 import { postBenchmarkCommentToJira, uploadArtifactsToJiraIssue } from '../jira/jiraHelpers';
-import { buildArtifactsForPlan, evaluateRunAgainstSla } from '../sandbox/demoRuns';
+import { evaluateRunAgainstSla } from '../gate/slaEvaluator';
+import { resolveEffectiveSla } from '../policy/framegatePolicy';
 import {
   addSprintSpendUsd,
   getIssueRuns,
@@ -12,6 +13,7 @@ import {
   GeneratedArtifact,
   GpuBenchmarkRun,
   GpuExecutionPlan,
+  RenderDiffSummary,
   VideoTimelineEvent,
 } from '../types';
 
@@ -46,6 +48,18 @@ interface IncomingGpuTelemetry {
   fpsSeries?: number[];
   vmInstanceName?: string;
   vmTerminated?: boolean;
+  /** Runner could not execute the plan. */
+  error?: string;
+  measurement?: Record<string, string | number | boolean | null>;
+  baseline?: GpuBenchmarkRun['baseline'];
+  renderDiff?: RenderDiffSummary;
+  /** `.framegate.yml` of the checked-out candidate: raw text and the runner's parsed `sla`. */
+  repoPolicy?: { raw?: string; sla?: unknown } | null;
+}
+
+function finiteNumber(value: unknown): number | undefined {
+  const n = typeof value === 'number' ? value : Number.NaN;
+  return Number.isFinite(n) ? n : undefined;
 }
 
 function getHeader(headers: WebtriggerRequest['headers'], name: string): string {
@@ -156,7 +170,7 @@ export async function handleGpuTelemetryWebtrigger(
   }
 
   const normalizedKey = payload.issueKey.trim().toUpperCase();
-  const { sla, sceneName: resolvedScene } = await resolveIssuePerformanceSla(normalizedKey);
+  const { sla: baseSla, sceneName: resolvedScene } = await resolveIssuePerformanceSla(normalizedKey);
   const existingRuns = await getIssueRuns(normalizedKey);
   const previous = existingRuns.find((r) => r.runId === payload.runId);
   const buildId = payload.buildId || previous?.buildId || 'candidate/head';
@@ -164,42 +178,51 @@ export async function handleGpuTelemetryWebtrigger(
   const plan = payload.plan || previous?.plan;
   const intent = payload.intent || previous?.intent || plan?.intent;
 
-  const avgFps = Number(payload.avgFps ?? 0);
-  const onePercentLowFps = Number(payload.onePercentLowFps ?? 0);
-  const peakVramGb = Number(payload.peakVramGb ?? 0);
-  const shaderErrors = Number(payload.shaderErrors || 0);
+  // Thresholds: Confluence / default SLA, overridden by the repository's .framegate.yml.
+  const { sla, warnings: policyWarnings } = resolveEffectiveSla(baseSla, payload.repoPolicy);
+
+  const avgFps = finiteNumber(payload.avgFps) ?? 0;
+  const onePercentLowFps = finiteNumber(payload.onePercentLowFps) ?? 0;
+  const peakVramGb = finiteNumber(payload.peakVramGb) ?? 0;
+  const shaderErrors = finiteNumber(payload.shaderErrors) ?? 0;
+  const visualDiffPct = finiteNumber(payload.visualDiffPct) ?? finiteNumber(payload.renderDiff?.changedPixelPct);
   const p99LatencyMs =
-    typeof payload.p99LatencyMs === 'number'
-      ? payload.p99LatencyMs
-      : typeof payload.computeResults?.p99LatencyMs === 'number'
-        ? Number(payload.computeResults.p99LatencyMs)
-        : undefined;
+    finiteNumber(payload.p99LatencyMs) ?? finiteNumber(payload.computeResults?.p99LatencyMs);
+  const isSceneWorkload =
+    plan?.workloadKind !== 'cuda-compute' && plan?.workloadKind !== 'custom-gpu-script';
+  // A scene run that reports no frame rate did not measure anything; never let it pass.
+  const error =
+    (typeof payload.error === 'string' && payload.error.trim()) ||
+    (isSceneWorkload && avgFps <= 0 ? 'Runner callback contained no frame-rate measurement.' : undefined) ||
+    undefined;
 
   const { status, summary } = evaluateRunAgainstSla(
-    { avgFps, onePercentLowFps, peakVramGb, shaderErrors, p99LatencyMs },
+    {
+      avgFps,
+      onePercentLowFps,
+      peakVramGb,
+      shaderErrors,
+      p99LatencyMs,
+      visualDiffPct,
+      error,
+      softwareRendering: payload.measurement?.softwareRendering === true,
+    },
     sla,
     buildId,
     sceneName,
     plan
   );
 
-  const fallbackArtifacts = buildArtifactsForPlan({
-    plan,
-    metrics: { avgFps, onePercentLowFps, peakVramGb, shaderErrors, p99LatencyMs },
-    buildId,
-    sceneName,
-    isRegression: status === 'BLOCK',
-    fpsSeries: payload.fpsSeries,
-  });
-
-  const rawArtifacts =
-    Array.isArray(payload.artifacts) && payload.artifacts.length > 0
-      ? payload.artifacts
-      : fallbackArtifacts.artifacts;
-
+  // Evidence is exactly what the runner produced. Nothing is synthesised on this side.
+  const rawArtifacts = Array.isArray(payload.artifacts) ? payload.artifacts : [];
   const uploadedArtifacts = await uploadArtifactsToJiraIssue(normalizedKey, rawArtifacts);
 
-  const costUsd = Number(payload.estimatedCostUsd ?? plan?.estimatedCostUsd ?? 0.012);
+  const consoleLines = [
+    ...(Array.isArray(payload.consoleLines) ? payload.consoleLines.map(String) : []),
+    ...policyWarnings.map((w) => `[.framegate.yml] ${w}`),
+  ];
+
+  const costUsd = finiteNumber(payload.estimatedCostUsd) ?? 0;
   const completedRun: GpuBenchmarkRun = {
     runId: payload.runId,
     issueKey: normalizedKey,
@@ -208,23 +231,25 @@ export async function handleGpuTelemetryWebtrigger(
     intent,
     plan,
     artifacts: uploadedArtifacts,
-    computeResults: payload.computeResults || fallbackArtifacts.computeResults,
-    videoEvents: payload.videoEvents || fallbackArtifacts.videoEvents,
-    consoleLines: payload.consoleLines || fallbackArtifacts.consoleLines,
-    visualDiffPct: payload.visualDiffPct ?? fallbackArtifacts.visualDiffPct,
+    computeResults: payload.computeResults,
+    videoEvents: payload.videoEvents,
+    consoleLines: consoleLines.length > 0 ? consoleLines.slice(-80) : undefined,
+    visualDiffPct,
+    error,
+    measurement: payload.measurement,
+    baseline: payload.baseline,
+    renderDiff: payload.renderDiff,
+    effectiveSla: sla,
     mode: 'gcp',
-    gpuModel: payload.gpuModel || 'NVIDIA L4 (GCP Spot)',
+    gpuModel: payload.gpuModel || previous?.gpuModel || 'unknown GPU',
     status,
     avgFps,
     onePercentLowFps,
     peakVramGb,
     shaderErrors,
-    durationSec: Number(payload.durationSec || 42),
+    durationSec: finiteNumber(payload.durationSec) ?? 0,
     estimatedCostUsd: costUsd,
-    fpsSeries:
-      Array.isArray(payload.fpsSeries) && payload.fpsSeries.length > 1
-        ? payload.fpsSeries.map(Number)
-        : [avgFps],
+    fpsSeries: Array.isArray(payload.fpsSeries) ? payload.fpsSeries.map(Number).filter(Number.isFinite) : [],
     summary,
     vmInstanceName: payload.vmInstanceName || previous?.vmInstanceName,
     vmTerminated: payload.vmTerminated ?? true,

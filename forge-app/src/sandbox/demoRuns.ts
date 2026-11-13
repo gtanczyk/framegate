@@ -3,76 +3,13 @@ import {
   GpuBenchmarkRun,
   GpuExecutionPlan,
   PerformanceSla,
-  VerdictStatus,
   VideoTimelineEvent,
 } from '../types';
+import { evaluateRunAgainstSla, RawTelemetryMetrics } from '../gate/slaEvaluator';
 import { renderTelemetrySnapshotPng } from './pngGenerator';
 
-export interface RawTelemetryMetrics {
-  avgFps: number;
-  onePercentLowFps: number;
-  peakVramGb: number;
-  shaderErrors: number;
-  p99LatencyMs?: number;
-}
-
-export function evaluateRunAgainstSla(
-  metrics: RawTelemetryMetrics,
-  sla: PerformanceSla,
-  buildId: string,
-  sceneName: string,
-  plan?: GpuExecutionPlan
-): { status: VerdictStatus; summary: string } {
-  const violations: string[] = [];
-
-  if (plan?.workloadKind === 'cuda-compute') {
-    const maxP99 = sla.maxP99LatencyMs ?? 45.0;
-    if (typeof metrics.p99LatencyMs === 'number' && metrics.p99LatencyMs > maxP99) {
-      violations.push(`p99 decode latency ${metrics.p99LatencyMs.toFixed(1)} ms > ${maxP99.toFixed(1)} ms SLA`);
-    }
-    if (metrics.peakVramGb > sla.maxVramGb) {
-      violations.push(`peak VRAM ${metrics.peakVramGb.toFixed(1)} GB > ${sla.maxVramGb.toFixed(1)} GB ceiling`);
-    }
-    if (metrics.shaderErrors > 0) {
-      violations.push(`non-zero CUDA kernel / runtime error count (${metrics.shaderErrors})`);
-    }
-    if (violations.length > 0) {
-      return {
-        status: 'BLOCK',
-        summary: `BLOCKED — CUDA / ML benchmark (${buildId}) failed SLA checks: ${violations.join('; ')}.`,
-      };
-    }
-    return {
-      status: 'SHIP',
-      summary: `SHIP — CUDA / ML benchmark (${buildId}) passed all SLA budgets: p99 ${(metrics.p99LatencyMs ?? 31.2).toFixed(1)} ms <= ${maxP99.toFixed(1)} ms, VRAM ${metrics.peakVramGb.toFixed(1)} GB <= ${sla.maxVramGb.toFixed(1)} GB. Ephemeral Spot GPU terminated.`,
-    };
-  }
-
-  if (metrics.avgFps < sla.minAvgFps) {
-    violations.push(`avg frame rate ${metrics.avgFps.toFixed(1)} FPS < ${sla.minAvgFps} FPS threshold`);
-  }
-  if (metrics.onePercentLowFps < sla.minOnePercentLowFps) {
-    violations.push(`1% low ${metrics.onePercentLowFps.toFixed(1)} FPS < ${sla.minOnePercentLowFps} FPS threshold`);
-  }
-  if (metrics.peakVramGb > sla.maxVramGb) {
-    violations.push(`peak GPU memory ${metrics.peakVramGb.toFixed(1)} GB > ${sla.maxVramGb.toFixed(1)} GB ceiling`);
-  }
-  if (metrics.shaderErrors > 0) {
-    violations.push(`Vulkan shader / NaN pixel regression (${metrics.shaderErrors} error)`);
-  }
-
-  if (violations.length > 0) {
-    return {
-      status: 'BLOCK',
-      summary: `BLOCKED — ${buildId} on "${sceneName}" violated ${sla.sourceTitle}: ${violations.join('; ')}.`,
-    };
-  }
-
-  return {
-    status: 'SHIP',
-    summary: `SHIP — ${buildId} on "${sceneName}" passed ${sla.sourceTitle}: avg ${metrics.avgFps.toFixed(1)} FPS, 1% low ${metrics.onePercentLowFps.toFixed(1)} FPS, peak VRAM ${metrics.peakVramGb.toFixed(1)} GB, zero shader errors. Ephemeral Spot GPU terminated.`,
-  };
-}
+export { evaluateRunAgainstSla } from '../gate/slaEvaluator';
+export type { RawTelemetryMetrics } from '../gate/slaEvaluator';
 
 export function buildArtifactsForPlan(params: {
   plan?: GpuExecutionPlan;
@@ -344,8 +281,9 @@ export function createSandboxBenchmarkRun(params: {
     videoEvents,
     consoleLines,
     visualDiffPct,
+    simulated: true,
     mode: 'sandbox',
-    gpuModel: 'NVIDIA L4 (24 GB · Spot Sandbox)',
+    gpuModel: 'Simulated NVIDIA L4 (Evaluation Sandbox)',
     status,
     avgFps: metrics.avgFps,
     onePercentLowFps: metrics.onePercentLowFps,
@@ -354,8 +292,8 @@ export function createSandboxBenchmarkRun(params: {
     durationSec,
     estimatedCostUsd,
     fpsSeries,
-    summary,
-    vmInstanceName: `fg-spot-l4-${buildId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 14)}`,
+    summary: `[Evaluation Sandbox — simulated, no GPU was used] ${summary}`,
+    vmInstanceName: `fg-sandbox-${buildId.replace(/[^a-z0-9]/gi, '').toLowerCase().slice(0, 14)}`,
     vmTerminated: true,
     createdAt: now,
     completedAt: now,

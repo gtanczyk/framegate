@@ -2,12 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import { view } from '@forge/bridge';
 import { AdminControlPlaneView, FrameGateMark } from './components/AdminControlPlane';
 import { CudaComputeProfilerView } from './components/CudaComputeProfilerView';
-import { LiveExecutionTheater } from './components/LiveExecutionTheater';
+import { RunProgress } from './components/LiveExecutionTheater';
+import { RealRunEvidenceView } from './components/RealRunEvidenceView';
 import { SimVideoTelemetryView } from './components/SimVideoTelemetryView';
 import { VisualDiffInspector } from './components/VisualDiffInspector';
 import {
   callBackend,
-  classifyLiveIntent,
   GpuBenchmarkRun,
   GpuConfig,
   GpuExecutionPlan,
@@ -210,7 +210,6 @@ export function App() {
 
   const [intentText, setIntentText] = useState(SCENARIO_PRESETS[0].intent);
   const [refInput, setRefInput] = useState(SCENARIO_PRESETS[0].ref);
-  const [previewPlan, setPreviewPlan] = useState<GpuExecutionPlan | null>(null);
   const [openDrawer, setOpenDrawer] = useState<'none' | 'plan' | 'defect'>('none');
 
   // Defect sub-task form
@@ -220,7 +219,6 @@ export function App() {
   );
   const [statusNotice, setStatusNotice] = useState<{ ok: boolean; text: string } | null>(null);
 
-  const skipTheaterRef = useRef(false);
 
   useEffect(() => {
     try {
@@ -267,6 +265,25 @@ export function App() {
       }
     })();
   }, []);
+
+  // While a run is in flight, poll the backend for its real state.
+  const hasRunningRun = runs.some((r) => r.status === 'RUNNING');
+  useEffect(() => {
+    if (!hasRunningRun || !issueKey) return;
+    const timer = window.setInterval(async () => {
+      try {
+        const data = await callBackend<{ runs: GpuBenchmarkRun[]; sprintSpendUsd: number }>(
+          'getIssueDashboard',
+          { issueKey }
+        );
+        setRuns(data.runs || []);
+        setSprintSpendUsd(data.sprintSpendUsd || 0);
+      } catch {
+        // transient; next tick retries
+      }
+    }, 4000);
+    return () => window.clearInterval(timer);
+  }, [hasRunningRun, issueKey]);
 
   const toggleStandaloneTheme = () => {
     const next = !darkPreview;
@@ -349,38 +366,23 @@ export function App() {
   const currentRun = runs[resolvedIdx] || null;
   const previousRun = runs[resolvedIdx + 1] || null;
 
-  const activePlan = previewPlan || currentRun?.plan || null;
+  const activePlan = currentRun?.plan || null;
   const currentWorkload: WorkloadKind = currentRun?.plan?.workloadKind || '3d-scene-benchmark';
-  const livePreview = classifyLiveIntent(intentText);
   const maxP99Sla = sla?.maxP99LatencyMs ?? 45.0;
   const gpuShortLabel = (config?.gpuType || 'nvidia-l4').replace('nvidia-', '').toUpperCase();
 
-  const handleTogglePlanDrawer = async () => {
-    if (openDrawer === 'plan') {
-      setOpenDrawer('none');
-      return;
-    }
-    setOpenDrawer('plan');
-    try {
-      const res = await callBackend<{ plan: GpuExecutionPlan }>('previewIntentPlan', {
-        issueKey,
-        buildId: refInput,
-        intent: intentText,
-      });
-      setPreviewPlan(res.plan);
-    } catch {
-      // keep existing plan if offline
-    }
+  const handleTogglePlanDrawer = () => {
+    setOpenDrawer(openDrawer === 'plan' ? 'none' : 'plan');
   };
 
   const handleRunOnGpu = async () => {
     if (running) return;
-    skipTheaterRef.current = false;
     setRunning(true);
     setStatusNotice(null);
-    const startedAt = Date.now();
     try {
-      const backendPromise = callBackend<{
+      // Returns as soon as the run is accepted; planning and execution continue in the
+      // backend and are picked up by the polling effect below.
+      const res = await callBackend<{
         run: GpuBenchmarkRun;
         runs: GpuBenchmarkRun[];
         sprintSpendUsd: number;
@@ -391,18 +393,9 @@ export function App() {
         originSurface: 'jira',
         postComment: true,
       });
-
-      // Let the 5-stage live telemetry theater play (~2.6s) unless skipped
-      while (Date.now() - startedAt < 2650 && !skipTheaterRef.current) {
-        await new Promise((r) => window.setTimeout(r, 90));
-      }
-
-      const res = await backendPromise;
       setRuns(res.runs);
       setSelectedRunId(res.run.runId);
       setSprintSpendUsd(res.sprintSpendUsd);
-      setPreviewPlan(null);
-      if (openDrawer === 'plan') setOpenDrawer('none');
     } catch (err) {
       setStatusNotice({ ok: false, text: (err as Error).message });
     } finally {
@@ -522,11 +515,15 @@ export function App() {
               Confluence SLA: &ge;{sla?.minAvgFps ?? 60} FPS · &le;{maxP99Sla}ms p99 · &le;
               {(sla?.maxVramGb ?? 6.0).toFixed(1)}GB
             </span>
-            <span className="fg-context-tag mono">.framegate.yml: Allowlist Active</span>
+            {currentRun?.effectiveSla?.overriddenByRepoPolicy && (
+              <span className="fg-context-tag mono">
+                .framegate.yml overrides: {currentRun.effectiveSla.overriddenByRepoPolicy.join(', ')}
+              </span>
+            )}
           </div>
           <span className="fg-pill fg-pill-accent mono">
-            {livePreview.detectedLang === 'PL' ? 'PL -> EN · ' : ''}
-            {livePreview.viewLabel} · est. {livePreview.estCost}
+            Planner: Claude managed agent
+            {currentRun?.plan?.plannerInspectedRepository ? ' · repository inspected' : ''}
           </span>
         </div>
 
@@ -548,11 +545,7 @@ export function App() {
             />
             <div className="fg-composer-meta">
               <div className="fg-cluster">
-                <span>Profile:</span>
-                <code className="mono" style={{ color: 'var(--text-primary)' }}>
-                  {livePreview.profileLabel}
-                </code>
-                <span>· Target Ref:</span>
+                <span>Target Ref:</span>
                 <input
                   className="fg-input mono"
                   style={{ width: 132, padding: '2px 6px', fontSize: 11 }}
@@ -577,7 +570,6 @@ export function App() {
                   onClick={() => {
                     setIntentText(preset.intent);
                     setRefInput(preset.ref);
-                    setPreviewPlan(null);
                   }}
                 >
                   {preset.label}
@@ -655,17 +647,12 @@ export function App() {
         )}
 
         {/* Live 5-Stage Execution Theater vs Clean Empty State vs Polymorphic Inspector */}
-        {running ? (
-          <LiveExecutionTheater
-            issueKey={issueKey}
-            refName={refInput}
+        {currentRun && currentRun.status === 'RUNNING' ? (
+          <RunProgress
+            run={currentRun}
             gpuLabel={gpuShortLabel}
             zone={config?.gcpZone || 'us-central1-a'}
             ttlMinutes={config?.defaultTtlMinutes ?? 10}
-            livePreview={livePreview}
-            onSkipAnimation={() => {
-              skipTheaterRef.current = true;
-            }}
           />
         ) : !currentRun ? (
           <div className="fg-empty">
@@ -725,8 +712,28 @@ export function App() {
               )}
             </div>
 
-            {/* Polymorphic View Switch */}
-            {currentWorkload === 'cuda-compute' ? (
+            {currentRun.simulated || currentRun.mode === 'sandbox' ? (
+              <div className="fg-pill fg-pill-warn" style={{ whiteSpace: 'normal', padding: '6px 10px' }}>
+                Evaluation Sandbox: the plan below is real, the numbers and images are simulated. No
+                GPU was used. Switch to BYOC in Compute &amp; FinOps for measured results.
+              </div>
+            ) : null}
+
+            {/* Simulated runs keep the illustrative views; real runs show only runner evidence. */}
+            {currentRun.mode === 'gcp' ? (
+              <>
+                {currentWorkload === '3d-scene-benchmark' || currentWorkload === 'video-flythrough' ? (
+                  <VisualDiffInspector
+                    run={currentRun}
+                    previousRun={previousRun}
+                    sceneName={sceneName}
+                    sla={currentRun.effectiveSla || sla}
+                    onPinDefect={handlePinFromInspector}
+                  />
+                ) : null}
+                <RealRunEvidenceView run={currentRun} sla={currentRun.effectiveSla || sla} />
+              </>
+            ) : currentWorkload === 'cuda-compute' ? (
               <CudaComputeProfilerView run={currentRun} previousRun={previousRun} sla={sla} />
             ) : currentWorkload === 'video-flythrough' ? (
               <SimVideoTelemetryView

@@ -9,9 +9,12 @@
     "test": "node --import tsx --test test/*.test.ts"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "^1.8.0",
     "@forge/api": "^8.5.0",
+    "@forge/events": "^3.0.10",
     "@forge/kvs": "^2.1.2",
-    "@forge/resolver": "^2.0.2"
+    "@forge/resolver": "^2.0.2",
+    "yaml": "^2.9.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

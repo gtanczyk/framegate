@@ -28,6 +28,7 @@ jobs:
     env:
       FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
       FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -75,6 +76,15 @@ jobs:
             git commit -m "chore(forge): persist registered FrameGate core app.id [skip ci]"
             git push origin HEAD:${{ github.ref_name }}
           fi
+
+      - name: Configure intent planner key (Claude Managed Agents)
+        working-directory: forge-app
+        run: |
+          if [[ -z "${ANTHROPIC_API_KEY}" ]]; then
+            echo "::error::Brak sekretu ANTHROPIC_API_KEY. Planner intencji działa na Claude Managed Agents i bez klucza aplikacja odrzuca każdy run."
+            exit 1
+          fi
+          forge variables set --encrypt -e development ANTHROPIC_API_KEY "${ANTHROPIC_API_KEY}"
 
       - name: Deploy Core App to Forge (development)
         working-directory: forge-app

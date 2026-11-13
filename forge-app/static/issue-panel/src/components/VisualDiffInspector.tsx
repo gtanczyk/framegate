@@ -1,5 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { GpuBenchmarkRun, PerformanceSla, PinAnnotation } from '../uiTypes';
+import {
+  callBackend,
+  GpuBenchmarkRun,
+  PerformanceSla,
+  PinAnnotation,
+  RunEvidence,
+} from '../uiTypes';
 
 type DiffMode = 'wipe' | 'heatmap' | 'onion' | 'side';
 
@@ -33,17 +39,74 @@ export function VisualDiffInspector({
   const stageRef = useRef<HTMLDivElement | null>(null);
   const heatmapCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
+  const [evidence, setEvidence] = useState<RunEvidence>({});
+  const [evidenceState, setEvidenceState] = useState<'idle' | 'loading' | 'ready'>('idle');
+
   const isBlocked = run.status === 'BLOCK';
-  const leftRenderSrc = isBlocked ? './renders/harbor-clean.jpg' : './renders/harbor-broken.jpg';
-  const rightRenderSrc = isBlocked ? './renders/harbor-broken.jpg' : './renders/harbor-clean.jpg';
-  const leftLabel = isBlocked ? 'BASELINE · main' : 'PREVIOUS · regression ref';
-  const rightLabel = isBlocked
-    ? `CANDIDATE · ${run.buildId} (NaN Bloom)`
-    : `CANDIDATE · ${run.buildId} (Verified Fix)`;
+  // Evaluation Sandbox runs execute nothing: they show stock illustration frames, clearly labelled.
+  const isSimulated = run.mode === 'sandbox' || run.simulated === true;
+  const hasRealScreens = (run.artifacts || []).some(
+    (a) => a.kind === 'screenshots' && a.role && a.jiraAttachmentId
+  );
+
+  // Load the real renders captured on the GPU VM (stored as Jira attachments).
+  useEffect(() => {
+    let cancelled = false;
+    setEvidence({});
+    if (isSimulated || !hasRealScreens) {
+      setEvidenceState('idle');
+      return;
+    }
+    setEvidenceState('loading');
+    callBackend<{ evidence: RunEvidence }>('getRunEvidence', {
+      issueKey: run.issueKey,
+      runId: run.runId,
+    })
+      .then((res) => {
+        if (!cancelled) {
+          setEvidence(res.evidence || {});
+          setEvidenceState('ready');
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setEvidenceState('ready');
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [run.runId, run.issueKey, isSimulated, hasRealScreens]);
+
+  const baselineRef = run.baseline?.ref || run.renderDiff?.baselineRef || 'main';
+  const realCandidate = evidence.candidate;
+  const realBaseline = evidence.baseline || evidence.candidate;
+  const realDiff = evidence.diff;
+  const hasBaselineRender = Boolean(evidence.baseline);
+  const captureW = run.renderDiff?.width ?? 1920;
+  const captureH = run.renderDiff?.height ?? 1080;
+
+  const leftRenderSrc = isSimulated
+    ? isBlocked
+      ? './renders/harbor-clean.jpg'
+      : './renders/harbor-broken.jpg'
+    : realBaseline || '';
+  const rightRenderSrc = isSimulated
+    ? isBlocked
+      ? './renders/harbor-broken.jpg'
+      : './renders/harbor-clean.jpg'
+    : realCandidate || '';
+  const leftLabel = isSimulated
+    ? 'SIMULATED · illustration only'
+    : hasBaselineRender
+      ? `BASELINE · ${baselineRef}`
+      : 'NO BASELINE RENDER';
+  const rightLabel = isSimulated
+    ? `SIMULATED · ${run.buildId}`
+    : `CANDIDATE · ${run.buildId}${run.renderDiff?.frame !== undefined ? ` · frame ${run.renderDiff.frame}` : ''}`;
+  const noRenders = !isSimulated && !rightRenderSrc;
 
   // Compute real pixel-by-pixel delta heatmap onto HTML5 canvas
   useEffect(() => {
-    if (mode !== 'heatmap') return;
+    if (mode !== 'heatmap' || realDiff || !leftRenderSrc || !rightRenderSrc) return;
     let cancelled = false;
 
     const imgA = new Image();
@@ -140,7 +203,7 @@ export function VisualDiffInspector({
     return () => {
       cancelled = true;
     };
-  }, [mode, leftRenderSrc, rightRenderSrc, isBlocked]);
+  }, [mode, leftRenderSrc, rightRenderSrc, isBlocked, realDiff]);
 
   const computeRelativeCoords = (clientX: number, clientY: number) => {
     const rect = stageRef.current?.getBoundingClientRect();
@@ -155,10 +218,10 @@ export function VisualDiffInspector({
     if (!pos) return;
 
     if (pinMode) {
-      const pxX = Math.round((pos.xPct / 100) * 1920);
-      const pxY = Math.round((pos.yPct / 100) * 1080);
+      const pxX = Math.round((pos.xPct / 100) * captureW);
+      const pxY = Math.round((pos.yPct / 100) * captureH);
       const nextId = pins.length + 1;
-      const deltaLabel = isBlocked ? 'NaN specular divergence' : 'Verified shader region';
+      const deltaLabel = isBlocked ? 'Render regression' : 'Reviewed region';
       const newPin: PinAnnotation = {
         id: nextId,
         xPct: pos.xPct,
@@ -199,26 +262,30 @@ export function VisualDiffInspector({
   // Run-to-run deltas if a previous run exists on the same issue
   const fpsDelta =
     previousRun && previousRun.runId !== run.runId ? run.avgFps - previousRun.avgFps : null;
-  const ssimVal = run.visualDiffPct ?? (isBlocked ? 34.8 : 0.14);
+  const ssimVal = typeof run.visualDiffPct === 'number' ? run.visualDiffPct : null;
   const prevSsim =
-    previousRun && previousRun.runId !== run.runId
-      ? (previousRun.visualDiffPct ?? (previousRun.status === 'BLOCK' ? 34.8 : 0.14))
+    previousRun && previousRun.runId !== run.runId && typeof previousRun.visualDiffPct === 'number'
+      ? previousRun.visualDiffPct
       : null;
-  const ssimDelta = prevSsim !== null ? ssimVal - prevSsim : null;
+  const ssimDelta = prevSsim !== null && ssimVal !== null ? ssimVal - prevSsim : null;
+  const maxDiffPct = sla?.maxVisualDiffPct;
+  const diffFails = ssimVal !== null && typeof maxDiffPct === 'number' && ssimVal > maxDiffPct;
 
-  const hoverPxX = hoverPos ? Math.round((hoverPos.xPct / 100) * 1920) : 0;
-  const hoverPxY = hoverPos ? Math.round((hoverPos.yPct / 100) * 1080) : 0;
+  const hoverPxX = hoverPos ? Math.round((hoverPos.xPct / 100) * captureW) : 0;
+  const hoverPxY = hoverPos ? Math.round((hoverPos.yPct / 100) * captureH) : 0;
 
   return (
     <>
       <div className="fg-metrics-strip">
         <div className="fg-metric-cell">
-          <div className="fg-metric-label">Pixel Diff (SSIM vs main)</div>
+          <div className="fg-metric-label">Changed pixels vs {baselineRef}</div>
           <div
             className="fg-metric-value mono"
-            style={{ color: isBlocked ? 'var(--fail-fg)' : 'var(--pass-fg)' }}
+            style={{
+              color: ssimVal === null ? undefined : diffFails ? 'var(--fail-fg)' : 'var(--pass-fg)',
+            }}
           >
-            {ssimVal.toFixed(2)}%
+            {ssimVal === null ? 'n/a' : `${ssimVal.toFixed(2)}%`}
             {ssimDelta !== null && Math.abs(ssimDelta) >= 0.05 && (
               <span className={`fg-delta ${ssimDelta < 0 ? 'fg-delta-good' : 'fg-delta-bad'}`}>
                 {ssimDelta > 0 ? `+${ssimDelta.toFixed(1)}%` : `${ssimDelta.toFixed(1)}%`}
@@ -226,7 +293,11 @@ export function VisualDiffInspector({
             )}
           </div>
           <div className="fg-metric-sub">
-            {isBlocked ? 'NaN specular divergence' : '99.86% structural match'}
+            {isSimulated
+              ? 'Simulated value (sandbox)'
+              : run.renderDiff
+                ? `SSIM ${run.renderDiff.ssim.toFixed(4)}${typeof maxDiffPct === 'number' ? ` · limit ${maxDiffPct}%` : ''}`
+                : 'No baseline render to compare'}
           </div>
         </div>
 
@@ -353,7 +424,19 @@ export function VisualDiffInspector({
         </div>
 
         {/* Viewport Render Area */}
-        {mode === 'side' ? (
+        {noRenders ? (
+          <div className="fg-split-stage" style={{ display: 'grid', placeItems: 'center' }}>
+            <div className="mono" style={{ fontSize: 12, color: 'var(--text-muted)', padding: 24 }}>
+              {evidenceState === 'loading'
+                ? 'Loading renders captured on the GPU VM...'
+                : run.status === 'RUNNING'
+                  ? 'Waiting for the GPU VM to deliver renders...'
+                  : run.error
+                    ? `No renders: ${run.error}`
+                    : 'This run delivered no screenshots.'}
+            </div>
+          </div>
+        ) : mode === 'side' ? (
           <div className="fg-side-by-side">
             <div className="fg-side-pane">
               <img src={leftRenderSrc} alt={leftLabel} className="fg-split-img" />
@@ -386,11 +469,23 @@ export function VisualDiffInspector({
               setHoverPos(null);
             }}
           >
-            {mode === 'heatmap' ? (
+            {mode === 'heatmap' && realDiff ? (
+              <>
+                <img src={realDiff} alt="Pixel diff heatmap" className="fg-split-img" />
+                <div className="fg-hud-tag mono" style={{ left: 10 }}>
+                  PIXEL DIFF · {run.buildId} vs {baselineRef} (computed on the GPU VM)
+                </div>
+                <div className="fg-hud-tag mono" style={{ right: 10 }}>
+                  {run.renderDiff
+                    ? `Changed: ${run.renderDiff.changedPixelPct}% px · Max dRGB: ${run.renderDiff.maxDelta ?? 'n/a'} · SSIM ${run.renderDiff.ssim}`
+                    : ''}
+                </div>
+              </>
+            ) : mode === 'heatmap' ? (
               <>
                 <canvas ref={heatmapCanvasRef} className="fg-split-img" />
                 <div className="fg-hud-tag mono" style={{ left: 10 }}>
-                  PIXEL DELTA HEATMAP · {isBlocked ? 'REGRESSION HOTSPOTS' : 'HEALED SHADER DELTA'}
+                  {isSimulated ? 'SIMULATED · ' : ''}PIXEL DELTA HEATMAP
                 </div>
                 <div className="fg-hud-tag mono" style={{ right: 10 }}>
                   {heatmapStats

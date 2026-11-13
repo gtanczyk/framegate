@@ -16,6 +16,8 @@ export interface PerformanceSla {
   minOnePercentLowFps: number;
   maxVramGb: number;
   maxP99LatencyMs?: number;
+  maxVisualDiffPct?: number;
+  overriddenByRepoPolicy?: string[];
 }
 
 export interface GpuExecutionPlan {
@@ -31,7 +33,17 @@ export interface GpuExecutionPlan {
   calculations: string[];
   acceptanceCriteria: string[];
   deliveryTargets: string[];
-  plannerEngine: 'vertex-gemini' | 'heuristic-agent';
+  plannerEngine: 'claude-managed-agent';
+  plannerModel?: string;
+  plannerSessionId?: string;
+  plannerInspectedRepository?: boolean;
+  benchmark?: {
+    scene?: string;
+    resolution?: string;
+    frames?: number;
+    baselineRef?: string;
+    videoSeconds?: number;
+  };
   reasoningSteps: string[];
   estimatedCostUsd?: number;
   ttlSeconds?: number;
@@ -49,6 +61,7 @@ export interface GeneratedArtifact {
   title: string;
   description: string;
   mimeType: string;
+  role?: 'baseline' | 'candidate' | 'diff';
   filename?: string;
   jiraAttachmentId?: string;
   downloadUrl?: string;
@@ -64,6 +77,10 @@ export interface GpuConfig {
   gpuType: 'nvidia-l4' | 'nvidia-tesla-t4';
   machineType: 'g2-standard-4' | 'n1-standard-4';
   runnerImage: string;
+  projectRepoUrl?: string;
+  projectSubdir?: string;
+  hasProjectRepoToken?: boolean;
+  vmSourceImage?: string;
   gcsBucket?: string;
   sprintBudgetUsd: number;
   maxCostPerRunUsd?: number;
@@ -96,6 +113,22 @@ export interface GpuBenchmarkRun {
   videoEvents?: VideoTimelineEvent[];
   consoleLines?: string[];
   visualDiffPct?: number;
+  phase?: 'planning' | 'provisioning' | 'executing';
+  error?: string;
+  simulated?: boolean;
+  measurement?: Record<string, string | number | boolean | null>;
+  baseline?: { ref?: string; commit?: string; avgFps?: number; onePercentLowFps?: number };
+  renderDiff?: {
+    changedPixelPct: number;
+    ssim: number;
+    maxDelta?: number;
+    threshold?: number;
+    width?: number;
+    height?: number;
+    frame?: number;
+    baselineRef?: string;
+  };
+  effectiveSla?: PerformanceSla;
   mode: 'sandbox' | 'gcp';
   gpuModel: string;
   status: 'SHIP' | 'BLOCK' | 'RUNNING';
@@ -112,6 +145,9 @@ export interface GpuBenchmarkRun {
   createdAt: string;
 }
 
+/** Real evidence of a run as data: URLs (baseline / candidate / diff renders, video clip). */
+export type RunEvidence = Partial<Record<'baseline' | 'candidate' | 'diff' | 'video', string>>;
+
 export interface PinAnnotation {
   id: number;
   xPct: number;
@@ -124,7 +160,6 @@ export interface PinAnnotation {
 export interface ScenarioPreset {
   label: string;
   ref: string;
-  estCost: string;
   intent: string;
 }
 
@@ -132,83 +167,28 @@ export const SCENARIO_PRESETS: ScenarioPreset[] = [
   {
     label: 'Visual diff · Pass',
     ref: 'fix/water-ssr',
-    estCost: '~$0.011',
     intent:
       'Compare branch fix/water-ssr against main on L4 GPU, generate pixel-aligned Before/After render diff, and verify 60 FPS SLA',
   },
   {
     label: 'Shader regression · Block',
     ref: 'build-141',
-    estCost: '~$0.011',
     intent:
       'Verify candidate build-141 on harbor_dock_pbr, capture visual render diff for NaN water shader artifacts, and enforce SLA gate',
   },
   {
     label: 'Sim video (PL -> EN)',
     ref: 'sim/amr-lidar',
-    estCost: '~$0.015',
     intent:
       'Odpal 8s symulacji LiDAR wózka AMR na gałęzi sim/amr-lidar, nagraj wideo 1080p60 NVENC i oznacz spadki frame-time',
   },
   {
     label: 'CUDA / vLLM latency',
     ref: 'feat/awq-kernel',
-    estCost: '~$0.012',
     intent:
       'Benchmark vLLM Llama-3-8B AWQ on Spot L4 for feat/awq-kernel, compute token throughput, p50-p99 decode latency, and Tensor Core TFLOPS',
   },
 ];
-
-export interface LiveIntentPreview {
-  workloadKind: WorkloadKind;
-  profileLabel: string;
-  estCost: string;
-  detectedLang: 'EN' | 'PL';
-  viewLabel: string;
-}
-
-export function classifyLiveIntent(intent: string): LiveIntentPreview {
-  const lower = intent.toLowerCase();
-  const isPolish =
-    /[ąćęłńóśźż]/i.test(intent) ||
-    /\b(odpal|sprawdź|porównaj|nagraj|policz|gałęzi|symulacj|klatek|wideo)\b/i.test(lower);
-
-  if (
-    /\b(cuda|pytorch|torch|vllm|llama|awq|fp16|int4|tflops|latency|throughput|tok\/s|policz|oblicz)\b/i.test(
-      lower
-    )
-  ) {
-    return {
-      workloadKind: 'cuda-compute',
-      profileLabel: 'cuda-bench (PyTorch 2.5)',
-      estCost: '$0.012',
-      detectedLang: isPolish ? 'PL' : 'EN',
-      viewLabel: 'CUDA Latency Profiler',
-    };
-  }
-
-  if (
-    /\b(video|walkthrough|flythrough|lidar|amr|isaac|robot|wideo|nagraj|film|symulacj)\b/i.test(
-      lower
-    )
-  ) {
-    return {
-      workloadKind: 'video-flythrough',
-      profileLabel: 'sim-walkthrough (NVENC)',
-      estCost: '$0.015',
-      detectedLang: isPolish ? 'PL' : 'EN',
-      viewLabel: 'Sim Telemetry Scrubber',
-    };
-  }
-
-  return {
-    workloadKind: '3d-scene-benchmark',
-    profileLabel: 'render-diff (Vulkan 1.3)',
-    estCost: '$0.011',
-    detectedLang: isPolish ? 'PL' : 'EN',
-    viewLabel: 'Visual Render Inspector',
-  };
-}
 
 export async function callBackend<T>(
   functionKey: string,

@@ -78,6 +78,95 @@ export function verifyCallbackSignature(payloadRaw: string, signatureHex: string
   return timingSafeEqual(a, b);
 }
 
+/** Single-quotes a value for safe use in the VM's bash startup script. */
+export function shellQuote(value: string): string {
+  return `'${String(value).replace(/'/g, `'\\''`)}'`;
+}
+
+const DEFAULT_VM_SOURCE_IMAGE =
+  'projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580';
+
+export function buildRunnerStartupScript(params: {
+  config: GpuConfig;
+  runId: string;
+  issueKey: string;
+  buildId: string;
+  sceneName: string;
+  callbackUrl: string;
+  callbackSecret: string;
+  plan?: unknown;
+  projectRepoToken?: string;
+}): string {
+  const { config, runId, issueKey, buildId, sceneName, callbackUrl, callbackSecret, plan } = params;
+  const planB64 = plan ? Buffer.from(JSON.stringify(plan), 'utf8').toString('base64') : '';
+  const ttlMinutes = Math.max(1, Number(config.defaultTtlMinutes) || 10);
+  const hourlyUsd = config.machineType.startsWith('g2-') ? 0.28 : 0.18;
+
+  // Every value is single-quoted: issue summaries and intents are user-controlled text.
+  const env: Record<string, string> = {
+    RUN_ID: runId,
+    ISSUE_KEY: issueKey,
+    BUILD_ID: buildId,
+    SCENE_NAME: sceneName,
+    PLAN_JSON_B64: planB64,
+    CALLBACK_URL: callbackUrl,
+    CALLBACK_SECRET: callbackSecret,
+    PROJECT_REPO_URL: config.projectRepoUrl || '',
+    PROJECT_SUBDIR: config.projectSubdir || '',
+    PROJECT_REPO_TOKEN: params.projectRepoToken || '',
+    GPU_HOURLY_USD: String(hourlyUsd),
+    NVIDIA_DRIVER_CAPABILITIES: 'all',
+  };
+  const exports = Object.entries(env)
+    .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
+    .join('\n');
+  const dockerEnv = Object.keys(env)
+    .map((k) => `-e ${k}`)
+    .join(' ');
+
+  return `#!/bin/bash
+set -uo pipefail
+# Hard TTL safety timer: the VM powers off even if the container hangs.
+nohup bash -c "sleep $(( ${ttlMinutes} * 60 )) && shutdown -h now" >/dev/null 2>&1 &
+
+${exports}
+RUNNER_IMAGE=${shellQuote(config.runnerImage)}
+
+report_failure() {
+  # The runner posts its own errors; this covers failures before it could start.
+  local body sig
+  body=$(printf '{"runId":"%s","issueKey":"%s","error":"%s","vmTerminated":true}' "$RUN_ID" "$ISSUE_KEY" "$1")
+  sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$CALLBACK_SECRET" | awk '{print $NF}')
+  curl -sS -m 30 -X POST "$CALLBACK_URL" -H 'Content-Type: application/json' \\
+    -H "X-Framegate-Signature: $sig" --data-binary "$body" || true
+}
+
+# Wait for the NVIDIA driver (installed on first boot on some images).
+for i in $(seq 1 60); do nvidia-smi >/dev/null 2>&1 && break; sleep 5; done
+if ! nvidia-smi >/dev/null 2>&1; then
+  report_failure "GPU VM booted but nvidia-smi is not available (driver missing on the boot image)."
+  shutdown -h now; exit 1
+fi
+if ! docker info 2>/dev/null | grep -qi nvidia; then
+  nvidia-ctk runtime configure --runtime=docker >/dev/null 2>&1 && systemctl restart docker || true
+fi
+
+if ! docker pull "$RUNNER_IMAGE"; then
+  report_failure "Could not pull runner image $RUNNER_IMAGE (is the package public / the name correct?)."
+  shutdown -h now; exit 1
+fi
+
+docker run --rm --gpus all ${dockerEnv} "$RUNNER_IMAGE"
+rc=$?
+# The runner exits 0 once its callback (success or failure) was delivered.
+if [ "$rc" -ne 0 ]; then
+  report_failure "Runner container exited with code $rc before delivering results."
+fi
+
+shutdown -h now
+`;
+}
+
 export function buildSpotGpuInstancePayload(params: {
   config: GpuConfig;
   instanceName: string;
@@ -88,37 +177,10 @@ export function buildSpotGpuInstancePayload(params: {
   callbackUrl: string;
   callbackSecret: string;
   plan?: unknown;
+  projectRepoToken?: string;
 }) {
-  const {
-    config,
-    instanceName,
-    runId,
-    issueKey,
-    buildId,
-    sceneName,
-    callbackUrl,
-    callbackSecret,
-    plan,
-  } = params;
-  const planB64 = plan ? Buffer.from(JSON.stringify(plan), 'utf8').toString('base64') : '';
-
-  const startupScript = `#!/bin/bash
-set -euo pipefail
-# Hard TTL safety timer (Zombie Killer) — ensures GPU VM shuts down even if container hangs
-nohup bash -c "sleep $(( ${config.defaultTtlMinutes} * 60 )) && shutdown -h now" >/dev/null 2>&1 &
-
-docker run --rm --gpus all \\
-  -e RUN_ID="${runId}" \\
-  -e ISSUE_KEY="${issueKey}" \\
-  -e BUILD_ID="${buildId}" \\
-  -e SCENE_NAME="${sceneName}" \\
-  -e PLAN_JSON_B64="${planB64}" \\
-  -e CALLBACK_URL="${callbackUrl}" \\
-  -e CALLBACK_SECRET="${callbackSecret}" \\
-  "${config.runnerImage}"
-
-shutdown -h now
-`;
+  const { config, instanceName, issueKey } = params;
+  const startupScript = buildRunnerStartupScript(params);
 
   const baseBody: Record<string, unknown> = {
     name: instanceName,
@@ -137,8 +199,8 @@ shutdown -h now
         boot: true,
         autoDelete: true,
         initializeParams: {
-          diskSizeGb: '50',
-          sourceImage: 'projects/cos-cloud/global/images/family/cos-stable',
+          diskSizeGb: '100',
+          sourceImage: config.vmSourceImage || DEFAULT_VM_SOURCE_IMAGE,
         },
       },
     ],
@@ -150,7 +212,7 @@ shutdown -h now
     ],
     metadata: {
       items: [
-        { key: 'cos-metrics-enabled', value: 'true' },
+        { key: 'install-nvidia-driver', value: 'True' },
         { key: 'startup-script', value: startupScript },
       ],
     },
@@ -183,6 +245,7 @@ export async function dispatchGcpSpotGpuRun(params: {
   callbackUrl: string;
   callbackSecret: string;
   plan?: unknown;
+  projectRepoToken?: string;
 }): Promise<{ instanceName: string }> {
   const token = await mintGcpAccessToken(params.serviceAccountRaw);
   const sanitizedKey = params.issueKey.toLowerCase().replace(/[^a-z0-9]/g, '');

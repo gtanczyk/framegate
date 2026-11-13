@@ -34,7 +34,26 @@ export interface PerformanceSla {
   minOnePercentLowFps: number;
   maxVramGb: number;
   maxP99LatencyMs?: number;
+  /** Max share of pixels (in %) allowed to differ from the baseline render. Unset = not gated. */
+  maxVisualDiffPct?: number;
+  /** Keys overridden by the repository's `.framegate.yml` `sla:` section. */
+  overriddenByRepoPolicy?: string[];
 }
+
+/** Scene benchmark parameters the runner honours (intent plan > .framegate.yml > runner defaults). */
+export interface BenchmarkParams {
+  scene?: string;
+  resolution?: string;
+  frames?: number;
+  warmupFrames?: number;
+  baselineRef?: string;
+  videoSeconds?: number;
+}
+
+export type PlannerEngine = 'claude-managed-agent';
+
+/** Where an in-flight run currently is. */
+export type RunPhase = 'planning' | 'provisioning' | 'executing';
 
 export interface GpuExecutionPlan {
   intent: string;
@@ -49,7 +68,14 @@ export interface GpuExecutionPlan {
   calculations: string[];
   acceptanceCriteria: string[];
   deliveryTargets: SurfaceTarget[];
-  plannerEngine: 'vertex-gemini' | 'heuristic-agent';
+  plannerEngine: PlannerEngine;
+  /** Model the planner agent runs on. */
+  plannerModel?: string;
+  /** Managed Agents session that produced this plan (traceable in the Claude Console). */
+  plannerSessionId?: string;
+  /** True when the agent had the project repository mounted while planning. */
+  plannerInspectedRepository?: boolean;
+  benchmark?: BenchmarkParams;
   reasoningSteps: string[];
   estimatedCostUsd?: number;
   ttlSeconds?: number;
@@ -67,6 +93,8 @@ export interface GeneratedArtifact {
   title: string;
   description: string;
   mimeType: string;
+  /** For screenshots/video: which render this file is. */
+  role?: 'baseline' | 'candidate' | 'diff';
   filename?: string;
   base64Data?: string;
   jiraAttachmentId?: string;
@@ -86,6 +114,13 @@ export interface GpuConfig {
   gpuType: 'nvidia-l4' | 'nvidia-tesla-t4';
   machineType: 'g2-standard-4' | 'n1-standard-4';
   runnerImage: string;
+  /** Git URL of the project under test; the runner checks out candidate + baseline refs from it. */
+  projectRepoUrl?: string;
+  /** Optional directory of the Godot project inside the repository. */
+  projectSubdir?: string;
+  hasProjectRepoToken?: boolean;
+  /** Boot image for the GPU VM (needs NVIDIA driver + Docker + nvidia-container-toolkit). */
+  vmSourceImage?: string;
   gcsBucket?: string;
   sprintBudgetUsd: number;
   maxCostPerRunUsd?: number;
@@ -118,6 +153,18 @@ export interface GpuBenchmarkRun {
   videoEvents?: VideoTimelineEvent[];
   consoleLines?: string[];
   visualDiffPct?: number;
+  /** Set while status is RUNNING. */
+  phase?: RunPhase;
+  /** Set when planning failed or the runner could not execute the plan; the gate blocks and shows this text. */
+  error?: string;
+  /** What was actually measured and on what (engine, Vulkan adapter, frame count...). */
+  measurement?: Record<string, string | number | boolean | null>;
+  baseline?: { ref?: string; commit?: string; avgFps?: number; onePercentLowFps?: number };
+  renderDiff?: RenderDiffSummary;
+  /** SLA actually applied to this run (Confluence SLA with `.framegate.yml` overrides). */
+  effectiveSla?: PerformanceSla;
+  /** True for Evaluation Sandbox runs: numbers are simulated, nothing was executed on a GPU. */
+  simulated?: boolean;
   mode: ExecutionMode;
   gpuModel: string;
   status: VerdictStatus;
@@ -134,6 +181,21 @@ export interface GpuBenchmarkRun {
   webrtcStreamUrl?: string;
   createdAt: string;
   completedAt?: string;
+}
+
+export interface RenderDiffSummary {
+  changedPixelPct: number;
+  ssim: number;
+  meanAbsDelta?: number;
+  maxDelta?: number;
+  threshold?: number;
+  width?: number;
+  height?: number;
+  frame?: number;
+  baselineRef?: string;
+  baselineSha?: string;
+  changedBBox?: number[] | null;
+  frames?: Array<{ frame: number; changedPixelPct: number; ssim: number }>;
 }
 
 export interface PlaytestBugInput {

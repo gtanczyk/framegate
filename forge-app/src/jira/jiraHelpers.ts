@@ -64,7 +64,13 @@ export async function uploadArtifactsToJiraIssue(
     const ext =
       rest.mimeType === 'video/webm'
         ? 'webm'
-        : rest.mimeType === 'image/png'
+        : rest.mimeType === 'video/mp4'
+          ? 'mp4'
+          : rest.mimeType === 'image/jpeg'
+            ? 'jpg'
+            : rest.mimeType === 'text/plain'
+              ? 'log'
+              : rest.mimeType === 'image/png'
           ? 'png'
           : rest.mimeType === 'application/json'
             ? 'json'
@@ -134,6 +140,34 @@ export async function uploadArtifactsToJiraIssue(
 }
 
 /**
+ * Reads an attachment's bytes as a data: URL so the Custom UI can render real evidence
+ * (the browser cannot load Jira attachment URLs from inside the Forge iframe).
+ */
+export async function readAttachmentAsDataUrl(
+  attachmentId: string,
+  mimeType: string,
+  maxBytes = 1_500_000
+): Promise<string | null> {
+  try {
+    const res = await api
+      .asApp()
+      .requestJira(route`/rest/api/3/attachment/content/${attachmentId}?redirect=false`, {
+        headers: { Accept: '*/*' },
+      });
+    if (!res.ok) {
+      console.warn(`[FrameGate] Attachment ${attachmentId} content returned ${res.status}`);
+      return null;
+    }
+    const bytes = Buffer.from(await res.arrayBuffer());
+    if (bytes.byteLength === 0 || bytes.byteLength > maxBytes) return null;
+    return `data:${mimeType};base64,${bytes.toString('base64')}`;
+  } catch (err) {
+    console.warn(`[FrameGate] Could not read attachment ${attachmentId}:`, err);
+    return null;
+  }
+}
+
+/**
  * Posts a structured Atlassian Document Format (ADF) comment on a Jira issue with polymorphic GPU verification evidence.
  */
 export async function postBenchmarkCommentToJira(issueKey: string, run: GpuBenchmarkRun): Promise<void> {
@@ -157,7 +191,9 @@ export async function postBenchmarkCommentToJira(issueKey: string, run: GpuBench
     );
   } else {
     const diffSegment =
-      typeof run.visualDiffPct === 'number' ? ` | SSIM Pixel Diff: ${run.visualDiffPct}%` : '';
+      typeof run.visualDiffPct === 'number'
+        ? ` | Render diff vs ${run.baseline?.ref || 'baseline'}: ${run.visualDiffPct}% px${run.renderDiff ? ` (SSIM ${run.renderDiff.ssim})` : ''}`
+        : '';
     bulletLines.push(
       `Frame Telemetry: Avg ${run.avgFps.toFixed(1)} FPS | 1% Low ${run.onePercentLowFps.toFixed(1)} FPS${diffSegment}`
     );

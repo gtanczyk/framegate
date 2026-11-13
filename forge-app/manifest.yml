@@ -35,6 +35,11 @@ modules:
     - key: gpu-telemetry-callback
       function: webtrigger-handler
 
+  consumer:
+    - key: framegate-plan-consumer
+      queue: framegate-plan-queue
+      function: plan-and-dispatch-fn
+
   rovo:agent:
     - key: framegate-playtester
       name: FrameGate GPU Orchestrator
@@ -47,9 +52,11 @@ modules:
         recorded, or benchmarked on an ephemeral Spot GPU VM (pixel-aligned 3D
         render diffs, headless robotics/simulation video walkthroughs, or
         CUDA/PyTorch/vLLM latency & throughput benchmarks). Always invoke
-        orchestrate-gpu-intent-action with the user's intent and Jira issueKey,
-        then summarize the execution plan, FinOps Spot cost, collected evidence,
-        and Confluence SLA verdict.
+        orchestrate-gpu-intent-action with the user's intent and Jira issueKey.
+        The run is asynchronous: a planner agent prepares it and a GPU VM
+        executes it over a few minutes. Tell the user it was accepted, then use
+        get-gpu-report-action to read the plan, measured evidence, cost and SLA
+        verdict once it has finished. Report only what the report contains.
       conversationStarters:
         - Compare branch fix/water-ssr against main on L4 GPU and check 60 FPS SLA
         - Record an 8s headless simulation walkthrough on sim/amr-lidar and flag frame spikes
@@ -190,6 +197,9 @@ modules:
       handler: index.webtriggerHandler
     - key: workflow-gate-fn
       handler: index.workflowGateFn
+    - key: plan-and-dispatch-fn
+      handler: index.planAndDispatchFn
+      timeoutSeconds: 600
     - key: orchestrate-intent-fn
       handler: index.orchestrateIntentFn
     - key: run-gpu-action-fn
@@ -219,6 +229,7 @@ permissions:
     fetch:
       backend:
         - address: https://*.googleapis.com
+        - address: https://api.anthropic.com
 
 app:
   runtime:

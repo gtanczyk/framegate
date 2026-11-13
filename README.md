@@ -5,12 +5,30 @@
 
 ---
 
+## What is measured for real (and what is not)
+
+- **GPU runner (`gpu-runner/`)**: checks out the linked branch, runs the Godot 4.3 scene under Vulkan through `harness/framegate_harness.gd`, and reports wall-clock frame times (avg FPS, 1% low), GPU/CPU render times, peak VRAM (`nvidia-smi`), engine errors, screenshots and an H.264 flythrough. No number in the callback is hardcoded. A failed step is reported as `error` and fails the gate.
+- **Render diff**: the same scene is rendered from `benchmark.baselineRef` on the same machine with a fixed simulation step, then compared per pixel (changed pixel %, block SSIM, heatmap PNG). Baseline, candidate and diff images are attached to the Jira issue and shown in the issue panel.
+- **Intent planner**: a Claude Managed Agent (`forge-app/src/agent/intentPlanner.ts`) reads the issue text (English or Polish) and, when the project repository is on GitHub, inspects the repo before submitting a plan. There is no heuristic fallback. `ANTHROPIC_API_KEY` is required (`forge variables set --encrypt ANTHROPIC_API_KEY ...`); without it a run fails with a clear error. Optional: `FRAMEGATE_PLANNER_MODEL`, `FRAMEGATE_PLANNER_AGENT_ID`, `FRAMEGATE_PLANNER_ENVIRONMENT_ID` (see `infra/setup-planner-agent.mjs`).
+- **`.framegate.yml`**: read by the runner from the checked-out branch. `sla` overrides the gate thresholds (FPS, 1% low, VRAM, visual diff %), `benchmark` sets scene, resolution, frame counts, capture frames and baseline ref.
+- **Evaluation Sandbox** is the only simulated path. Its runs are flagged `simulated`, labelled as such in every view, and use no GPU.
+- **Not yet verified end to end**: a run on a real NVIDIA Spot VM. Software Vulkan (llvmpipe) runs are detected and fail the gate as `softwareRendering`.
+
+Run the runner locally (no callback, results written to a folder):
+
+```bash
+docker build -t framegate-runner gpu-runner
+docker run --rm -e RUN_ID=local -e FRAMEGATE_OUT_DIR=/out -v "$PWD/out:/out" framegate-runner
+```
+
+---
+
 ## Key Capabilities
 
 ### 1. Polymorphic Evidence Views Driven by Natural Language Intent
 Instead of forcing every workload into a single dashboard, FrameGate synthesizes a structured `GpuExecutionPlan` and adapts its Jira, Confluence, and Bitbucket UI to the workload automatically:
 - **`3d-scene-benchmark` (Visual Render Diff):** Pixel-aligned Before/After split loupe, SSIM structural divergence (`%`), frame-rate stability (`Avg FPS` & `1% Low`), peak VRAM, and real binary PNG diff attachments uploaded directly to the Jira issue.
-- **`video-flythrough` (Headless Simulation Walkthrough):** 1080p60 NVENC simulation capture (`AMR / LiDAR / Isaac / Vulkan`), interactive timeline scrubber (`0.0s–8.0s`), annotated frame-time spike pins (`29.8 ms`), and 1-click timestamped Jira defect sub-task creation.
+- **`video-flythrough` (Headless Simulation Walkthrough):** Movie Maker + H.264 simulation capture (`AMR / LiDAR / Isaac / Vulkan`), interactive timeline scrubber (`0.0s–8.0s`), annotated frame-time spike pins (`29.8 ms`), and 1-click timestamped Jira defect sub-task creation.
 - **`cuda-compute` (CUDA / PyTorch / vLLM Benchmark):** Dedicated ML & compute view (zero game metrics) displaying token throughput (`tok/s`), `p50 / p90 / p95 / p99` decode latency bars against Confluence SLA ceilings, sustained Tensor Core `TFLOPS`, peak allocated VRAM, and `nvidia-smi` stdout logs.
 
 ### 2. Enterprise Setup, BYOC Billing & Zero-Zombie FinOps (`jira:adminPage`)

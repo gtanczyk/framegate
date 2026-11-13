@@ -254,6 +254,8 @@ export function AdminControlPlaneView() {
     });
   };
 
+  const [repoToken, setRepoToken] = useState('');
+
   const handleCopyField = async (key: string, val: string) => {
     if (!val) return;
     const ok = await copyTextSafe(val);
@@ -271,9 +273,11 @@ export function AdminControlPlaneView() {
       const res = await callBackend<{ config: GpuConfig }>('saveAdminConfig', {
         config,
         serviceAccountJson: saJson,
+        projectRepoToken: repoToken,
       });
       setConfig(res.config);
       setSaJson('');
+      setRepoToken('');
       setBanner({
         ok: true,
         text: 'Saved Compute, FinOps guardrails, and encrypted credentials in Forge KVS.',
@@ -660,6 +664,60 @@ export function AdminControlPlaneView() {
                     placeholder="gs://framegate-ephemeral-artifacts"
                     value={config.gcsBucket || ''}
                     onChange={(e) => setConfig({ ...config, gcsBucket: e.target.value })}
+                  />
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 8, display: 'grid', gap: 8, gridTemplateColumns: '2fr 1fr 1fr' }}>
+                <div>
+                  <label className="fg-field-label">
+                    Project Repository (git URL the GPU runner checks out)
+                  </label>
+                  <input
+                    className="fg-input mono"
+                    placeholder="https://github.com/acme/harbor-game  (empty = bundled sample project)"
+                    value={config.projectRepoUrl || ''}
+                    onChange={(e) => setConfig({ ...config, projectRepoUrl: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="fg-field-label">Godot Project Subdirectory</label>
+                  <input
+                    className="fg-input mono"
+                    placeholder="(auto-detect project.godot)"
+                    value={config.projectSubdir || ''}
+                    onChange={(e) => setConfig({ ...config, projectSubdir: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="fg-field-label">
+                    Repo Access Token {config.hasProjectRepoToken ? '(stored)' : '(private repos)'}
+                  </label>
+                  <input
+                    className="fg-input mono"
+                    type="password"
+                    placeholder="write-only"
+                    value={repoToken}
+                    onChange={(e) => setRepoToken(e.target.value)}
+                  />
+                </div>
+              </div>
+
+              <div style={{ marginBottom: 8, display: 'grid', gap: 8, gridTemplateColumns: '1fr 1fr' }}>
+                <div>
+                  <label className="fg-field-label">GPU Runner Container Image</label>
+                  <input
+                    className="fg-input mono"
+                    value={config.runnerImage || ''}
+                    onChange={(e) => setConfig({ ...config, runnerImage: e.target.value })}
+                  />
+                </div>
+                <div>
+                  <label className="fg-field-label">VM Boot Image (NVIDIA driver + Docker)</label>
+                  <input
+                    className="fg-input mono"
+                    value={config.vmSourceImage || ''}
+                    onChange={(e) => setConfig({ ...config, vmSourceImage: e.target.value })}
                   />
                 </div>
               </div>

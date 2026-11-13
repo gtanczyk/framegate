@@ -1,0 +1,22 @@
+; FrameGate sample benchmark project (Godot 4.3, Forward+ / Vulkan).
+; Used by gpu-runner when the target repository has no Godot project of its own,
+; and as the reference workload for end-to-end runs on a GPU VM.
+
+config_version=5
+
+[application]
+
+config/name="FrameGate Harbor Benchmark"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.3", "Forward Plus")
+
+[display]
+
+window/size/viewport_width=1920
+window/size/viewport_height=1080
+window/vsync/vsync_mode=0
+
+[rendering]
+
+renderer/rendering_method="forward_plus"
+anti_aliasing/quality/msaa_3d=1

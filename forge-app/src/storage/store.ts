@@ -8,6 +8,11 @@ const PROJECT_SPEND_KEY = 'framegate:project-spend:v2';
 const FLEET_RECENT_KEY = 'framegate:fleet-recent:v2';
 const GCP_SA_SECRET_KEY = 'framegate:gcp-service-account-json';
 const CALLBACK_SECRET_KEY = 'framegate:callback-hmac-secret';
+const PROJECT_REPO_TOKEN_KEY = 'framegate:project-repo-token';
+
+/** GPU VM boot image with NVIDIA driver, Docker and nvidia-container-toolkit preinstalled. */
+export const DEFAULT_VM_SOURCE_IMAGE =
+  'projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580';
 
 export const DEFAULT_GPU_CONFIG: GpuConfig = {
   mode: 'sandbox',
@@ -17,6 +22,9 @@ export const DEFAULT_GPU_CONFIG: GpuConfig = {
   gpuType: 'nvidia-l4',
   machineType: 'g2-standard-4',
   runnerImage: 'ghcr.io/gtanczyk/codegeist2026-gpu-runner:latest',
+  projectRepoUrl: '',
+  projectSubdir: '',
+  vmSourceImage: DEFAULT_VM_SOURCE_IMAGE,
   gcsBucket: '',
   sprintBudgetUsd: 150,
   maxCostPerRunUsd: 0.35,
@@ -29,11 +37,15 @@ export const DEFAULT_GPU_CONFIG: GpuConfig = {
 
 export async function getGpuConfig(): Promise<GpuConfig> {
   const stored = (await kvs.get<Partial<GpuConfig>>(CONFIG_KEY)) || {};
-  const saSecret = await kvs.getSecret<string>(GCP_SA_SECRET_KEY);
+  const [saSecret, repoToken] = await Promise.all([
+    kvs.getSecret<string>(GCP_SA_SECRET_KEY),
+    kvs.getSecret<string>(PROJECT_REPO_TOKEN_KEY),
+  ]);
   const merged: GpuConfig = {
     ...DEFAULT_GPU_CONFIG,
     ...stored,
     hasServiceAccountSecret: Boolean(saSecret && saSecret.trim().length > 10),
+    hasProjectRepoToken: Boolean(repoToken && repoToken.trim().length > 0),
   };
   if (!merged.billingMode) {
     merged.billingMode = merged.mode === 'gcp' ? 'byoc' : 'sandbox';
@@ -43,7 +55,8 @@ export async function getGpuConfig(): Promise<GpuConfig> {
 
 export async function saveGpuConfig(
   partial: Partial<GpuConfig>,
-  serviceAccountJson?: string
+  serviceAccountJson?: string,
+  projectRepoToken?: string
 ): Promise<GpuConfig> {
   const current = await getGpuConfig();
   const nextMode =
@@ -60,6 +73,7 @@ export async function saveGpuConfig(
     billingMode: partial.billingMode || (nextMode === 'gcp' ? 'byoc' : 'sandbox'),
   };
   delete next.hasServiceAccountSecret;
+  delete next.hasProjectRepoToken;
   delete next.webtriggerUrl;
   delete next.callbackSecret;
 
@@ -67,8 +81,27 @@ export async function saveGpuConfig(
   if (serviceAccountJson && serviceAccountJson.trim().length > 0) {
     await kvs.setSecret(GCP_SA_SECRET_KEY, serviceAccountJson.trim());
   }
+  if (typeof projectRepoToken === 'string' && projectRepoToken.trim().length > 0) {
+    await kvs.setSecret(PROJECT_REPO_TOKEN_KEY, projectRepoToken.trim());
+  }
   return getGpuConfig();
 }
+
+export async function getProjectRepoToken(): Promise<string | undefined> {
+  return kvs.getSecret<string>(PROJECT_REPO_TOKEN_KEY);
+}
+
+const PLANNER_AGENT_KEY = 'framegate:planner-agent:v1';
+
+/** Managed Agents ids of the intent planner, provisioned once per installation. */
+export const plannerRegistry = {
+  async get() {
+    return kvs.get<{ agentId: string; environmentId: string; definitionHash: string }>(PLANNER_AGENT_KEY);
+  },
+  async set(value: { agentId: string; environmentId: string; definitionHash: string }) {
+    await kvs.set(PLANNER_AGENT_KEY, value);
+  },
+};
 
 export async function getGcpServiceAccountSecret(): Promise<string | undefined> {
   return kvs.getSecret<string>(GCP_SA_SECRET_KEY);

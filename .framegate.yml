@@ -1,32 +1,33 @@
-# FrameGate Declarative GPU Execution & Security Policy (.framegate.yml)
-# Maps free-form Natural Language intents from Jira / Confluence / Bitbucket / Rovo
-# onto approved container images, hardware tiers, and whitelisted CLI flags.
+# FrameGate repository policy (.framegate.yml)
+#
+# Read from the checked-out candidate ref by the GPU runner (gpu-runner/runner.py) and
+# re-validated by the Forge app (forge-app/src/policy/framegatePolicy.ts) when the run reports
+# back. Every key is optional.
 version: 1
 
-gpu:
-  tier: nvidia-l4          # nvidia-tesla-t4 | nvidia-l4 (default) | nvidia-a100 (requires lead approval)
-  provisioning: spot       # GCP / AWS Spot VM (~71% savings vs On-Demand)
-  ttlSeconds: 600          # Hypervisor maxRunDuration -> automatic DELETE of VM + scratch NVMe
-  maxCostPerRunUsd: 0.35
+# Gate thresholds. Values here override the Confluence / default SLA key by key.
+sla:
+  minAvgFps: 60              # average FPS over the measured frames
+  minOnePercentLowFps: 45    # mean FPS of the slowest 1% of frames
+  maxVramGb: 6.0             # peak GPU memory (nvidia-smi) during the run
+  maxVisualDiffPct: 2.0      # max % of pixels that may differ from the baseline render
+  # maxP99LatencyMs: 45      # compute workloads that report p99LatencyMs
 
-profiles:
-  render-diff:
-    workloadKind: 3d-scene-benchmark
-    image: ghcr.io/gtanczyk/framegate-vulkan-runner:4.3
-    command: framegate-vulkan-bench --frames 600 --resolution 1920x1080 --ssim-baseline main
-    allowFlags: [--scene, --resolution, --ref, --frames]
-    artifacts: [screenshots, fps-telemetry, logs]
+# Scene benchmark (workloads 3d-scene-benchmark / video-flythrough).
+benchmark:
+  project: gpu-runner/sample-project   # directory containing project.godot (auto-detected if omitted)
+  scene: res://main.tscn               # defaults to the project's main scene
+  resolution: 1920x1080
+  warmupFrames: 120                    # rendered but not measured (shader compilation, streaming)
+  frames: 600                          # measured frames
+  captureFrames: [270, 570]            # simulation frames to screenshot and diff
+  baselineRef: main                    # ref rendered on the same GPU for the diff
+  pixelThreshold: 12                   # per-pixel mean RGB delta (0-255) that counts as "changed"
+  videoSeconds: 6                      # clip length for video-flythrough
 
-  sim-walkthrough:
-    workloadKind: video-flythrough
-    image: ghcr.io/gtanczyk/framegate-sim-nvenc:2026.1
-    command: framegate-sim-record --duration 8s --nvenc --out /artifacts/walkthrough.mp4
-    allowFlags: [--suite, --duration, --ref]
-    artifacts: [video, fps-telemetry, logs]
-
-  cuda-bench:
-    workloadKind: cuda-compute
-    image: nvcr.io/nvidia/pytorch:24.10-py3
-    command: python3 bench_gpu_compute.py --device cuda:0 --dtype fp16 --requests 1024 --json-out /artifacts/compute_metrics.json
-    allowFlags: [--ref, --dtype, --requests]
-    artifacts: [compute-metrics, logs]
+# Compute workloads (cuda-compute / custom-gpu-script): a script in this repository that
+# accepts `--emit-json <path>` and writes a flat JSON object of metrics.
+# compute:
+#   script: tools/gpu_workload.py
+#   args: ["--requests", "1024"]
+#   timeoutSeconds: 420
