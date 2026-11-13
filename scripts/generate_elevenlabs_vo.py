@@ -194,8 +194,118 @@ def generate_sfx(filename, prompt, duration_sec):
         print(f"  [SFX SKIP] {filename}: {exc}")
 
 
+def run_audition():
+    print("Fetching ElevenLabs voice catalog & synthesizing 5 clean studio audition clips...")
+    catalog_voices = []
+    try:
+        req = urllib.request.Request(
+            "https://api.elevenlabs.io/v1/voices",
+            headers={"xi-api-key": API_KEY, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            raw = json.loads(resp.read().decode("utf-8"))
+        for v in raw.get("voices", []):
+            catalog_voices.append(
+                {
+                    "voice_id": v.get("voice_id"),
+                    "name": v.get("name"),
+                    "category": v.get("category"),
+                    "labels": v.get("labels", {}),
+                }
+            )
+        with open(os.path.join(OUT_DIR, "voices_catalog.json"), "w", encoding="utf-8") as f:
+            json.dump(catalog_voices, f, indent=2)
+        print(f"  [CATALOG] Found {len(catalog_voices)} voices")
+    except Exception as exc:
+        print(f"  [CATALOG WARN] {exc}")
+
+    try:
+        req2 = urllib.request.Request(
+            "https://api.elevenlabs.io/v1/shared-voices?accent=australian&page_size=15",
+            headers={"xi-api-key": API_KEY, "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req2, timeout=30) as resp2:
+            raw2 = json.loads(resp2.read().decode("utf-8"))
+        shared_au = [
+            {
+                "voice_id": v.get("voice_id"),
+                "name": v.get("name"),
+                "accent": v.get("accent"),
+                "gender": v.get("gender"),
+                "age": v.get("age"),
+                "use_case": v.get("use_case"),
+                "descriptive": v.get("descriptive"),
+                "free_users_allowed": v.get("free_users_allowed"),
+            }
+            for v in raw2.get("voices", [])[:15]
+        ]
+        with open(os.path.join(OUT_DIR, "shared_au_voices.json"), "w", encoding="utf-8") as f:
+            json.dump(shared_au, f, indent=2)
+        print(f"  [SHARED AU] Found {len(shared_au)} shared Australian voices")
+    except Exception as exc:
+        print(f"  [SHARED AU WARN] {exc}")
+
+    sample_line = (
+        "Introducing FrameGate — the revolutionary agentic cloud GPU verifier built right inside "
+        "Jira, Confluence, Bitbucket, and Rovo, for just 1.1 cents a run."
+    )
+    alt_au_id = "ZQe5CZNOzWyzPSCn5a3c"  # James (default fallback)
+    for v in catalog_voices:
+        acc = str(v.get("labels", {}).get("accent", "")).lower()
+        if "austral" in acc and v["voice_id"] != VOICE_CHARLIE:
+            alt_au_id = v["voice_id"]
+            print(f"  [ALT AU] Selected {v['name']} ({alt_au_id})")
+            break
+
+    tests = [
+        (
+            "aud_1_charlie_mlv2_calm.mp3",
+            VOICE_CHARLIE,
+            "eleven_multilingual_v2",
+            {"stability": 0.68, "similarity_boost": 0.65, "style": 0.0, "use_speaker_boost": False},
+            sample_line,
+        ),
+        (
+            "aud_2_daniel_v3_subtle_au.mp3",
+            "onwK4e9ZLuTAKqWW03F9",
+            "eleven_v3",
+            {"stability": 0.5, "similarity_boost": 0.65},
+            "[smooth studio narrator, light Australian inflection] " + sample_line,
+        ),
+        (
+            "aud_3_liam_v3_subtle_au.mp3",
+            "TX3LPaxmHKxFdv7VOQHJ",
+            "eleven_v3",
+            {"stability": 0.5, "similarity_boost": 0.60},
+            "[warm tech commercial presenter, subtle Australian accent] " + sample_line,
+        ),
+        (
+            "aud_4_george_v3_subtle_au.mp3",
+            "JBFqnCBsd6RMkjVDRZzb",
+            "eleven_v3",
+            {"stability": 0.5, "similarity_boost": 0.60},
+            "[friendly broadcast presenter, subtle Australian accent] " + sample_line,
+        ),
+        (
+            "aud_5_alt_au_mlv2.mp3",
+            alt_au_id,
+            "eleven_multilingual_v2",
+            {"stability": 0.65, "similarity_boost": 0.72, "style": 0.0, "use_speaker_boost": False},
+            sample_line,
+        ),
+    ]
+    for fn, vid, mid, stg, txt in tests:
+        try:
+            generate_mp3(fn, vid, mid, stg, txt)
+        except Exception as exc:
+            print(f"  [AUD SKIP] {fn}: {exc}")
+
+
 def main():
     only_clip = os.environ.get("ONLY_CLIP", "").strip()
+    if only_clip == "audition":
+        run_audition()
+        return
     selected = [c for c in CLIPS if not only_clip or c[0] == only_clip]
     print(f"Generating {len(selected)} pristine studio ElevenLabs voice clip(s) into {OUT_DIR}...")
     manifest = []
