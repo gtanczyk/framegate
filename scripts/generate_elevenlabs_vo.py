@@ -24,111 +24,112 @@ if not API_KEY:
 OUT_DIR = sys.argv[1] if len(sys.argv) > 1 else "tts-artifacts"
 os.makedirs(OUT_DIR, exist_ok=True)
 
+VOICE_LEAD = "JBFqnCBsd6RMkjVDRZzb"  # George: pristine large-diaphragm studio condenser, zero mic rasp
 VOICE_CHARLIE = "IKne3meq5aSn9XLyUdCD"
 VOICE_SARAH = "EXAVITQu4vr4xnSDxMaL"
 VOICE_BILL = "pqHfZKP75CvOlQylNhV4"
 
-# Healthy speaker similarity (0.62) prevents all vocoder warble/glitches while keeping accent light & crisp
-V3_SUBTLE_AU = {"stability": 0.5, "similarity_boost": 0.62}
-TAG_SUBTLE_AU = "[upbeat TV commercial presenter, subtle Australian accent, crisp international diction] "
+# Verified in aud_4_george_v3_subtle_au.mp3: 100% velvet condenser clarity + natural subtle Australian inflection
+V3_STUDIO_SUBTLE_AU = {"stability": 0.5, "similarity_boost": 0.60}
+TAG_SUBTLE_AU = "[friendly broadcast presenter, subtle Australian accent] "
 
 CLIPS = [
     (
         "tv_seg_00a_bw_hook.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "Has this ever happened to you? Your pull request is green, CI unit tests pass, and BAM!",
+        + "Has this ever happened to you? Your pull request is green, CI unit tests pass, and boom.",
     ),
     (
         "tv_seg_00b_bw_disaster.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "Production shaders explode, frame rates tank, and idle cloud GPUs burn "
-        "thousands of dollars while you sleep! Stop the madness!",
+        + "Production shaders break, frame rates tank, and idle cloud GPUs burn "
+        "thousands of dollars while you sleep. Stop the madness.",
     ),
     (
         "tv_seg_01_hero_intro.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "Introducing FrameGate! The revolutionary agentic cloud GPU verifier built right "
-        "inside Jira, Confluence, Bitbucket, and Rovo! Ephemeral Spot NVIDIA L4 power "
-        "for just 1.1 cents a run!",
+        + "Introducing FrameGate — the revolutionary agentic cloud GPU verifier built right "
+        "inside Jira, Confluence, Bitbucket, and Rovo. Ephemeral Spot NVIDIA L4 power "
+        "for just 1.1 cents a run.",
     ),
     (
         "tv_seg_02_confluence.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "Forget messy spreadsheets! FrameGate reads your team's living Confluence SLA table "
-        "automatically — 60 frames per second, V-RAM ceilings, and tail latency — zero copy-pasted configs!",
+        + "Forget messy spreadsheets. FrameGate reads your team's living Confluence SLA table "
+        "automatically — 60 frames per second, V-RAM ceilings, and tail latency — zero copy-pasted configs.",
     ),
     (
         "tv_seg_03_jira_heatmap.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "Type one plain-English prompt in Jira and watch the magic! FrameGate boots a Spot GPU "
+        + "Type one plain-English prompt in Jira and watch it work. FrameGate boots a Spot GPU "
         "in seconds, isolates 32 percent corrupted pixels on a live Delta Heatmap with a "
         "2.4-times zoom loupe, pins defect subtasks in one click, and blocks broken Jira issues "
-        "cold, until your fix hits 78 frames per second!",
+        "cold until your fix hits 78 frames per second.",
     ),
     (
         "tv_seg_04_wait_more_sim.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "But wait — there's more! Switch to sleek Dark Mode, type your prompt in English or even "
+        + "But wait — there's more. Switch to sleek Dark Mode, type your prompt in English or even "
         "Polish, and scrub live Retina LiDAR video frame by frame to catch a 29-millisecond "
-        "robotics stall in seconds!",
+        "robotics stall in seconds.",
     ),
     (
         "tv_seg_05a_cohost_question.mp3",
         VOICE_SARAH,
         "eleven_multilingual_v2",
-        {"stability": 0.48, "similarity_boost": 0.80, "style": 0.45, "use_speaker_boost": True, "speed": 1.04},
-        "Hold on! What about AI inference kernels and Bitbucket pull requests?",
+        {"stability": 0.58, "similarity_boost": 0.78, "style": 0.20, "use_speaker_boost": False, "speed": 1.03},
+        "Hold on — what about AI inference kernels and Bitbucket pull requests?",
     ),
     (
         "tv_seg_05b_cuda_rovo.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
-        + "Yes — FrameGate does it all! Profile CUDA and PyTorch tail latency with Nsight hardware gauges, "
-        "unlock Bitbucket merge checks automatically, and ask the FrameGate Rovo agent over MCP before you ship!",
+        + "Yes — FrameGate does it all. Profile CUDA and PyTorch tail latency with Nsight hardware gauges, "
+        "unlock Bitbucket merge checks automatically, and ask the FrameGate Rovo agent over MCP before you ship.",
     ),
     (
         "tv_seg_06_finops_bonus.mp3",
-        VOICE_CHARLIE,
+        VOICE_LEAD,
         "eleven_v3",
-        V3_SUBTLE_AU,
+        V3_STUDIO_SUBTLE_AU,
         TAG_SUBTLE_AU
         + "Deploy right now and get our Bring Your Own Cloud Fin-Ops suite and framegate-dot-yaml "
         "policy builder — zero percent markup, hard budget caps, and hypervisor auto-delete so "
-        "zombie VMs never exist!",
+        "zombie VMs never exist.",
     ),
     (
         "tv_seg_07a_call_now.mp3",
         VOICE_BILL,
         "eleven_multilingual_v2",
-        {"stability": 0.50, "similarity_boost": 0.80, "style": 0.45, "use_speaker_boost": True, "speed": 1.04},
-        "Call 1-800-SPOT-GPU, or install FrameGate on Atlassian Forge today! "
-        "Build with context. Ship with GPU confidence!",
+        {"stability": 0.58, "similarity_boost": 0.78, "style": 0.22, "use_speaker_boost": False, "speed": 1.03},
+        "Call 1-800-SPOT-GPU, or install FrameGate on Atlassian Forge today. "
+        "Build with context. Ship with GPU confidence.",
     ),
     (
         "tv_seg_07b_legal_fast.mp3",
         VOICE_BILL,
         "eleven_multilingual_v2",
-        {"stability": 0.68, "similarity_boost": 0.80, "style": 0.0, "use_speaker_boost": True, "speed": 1.08},
+        {"stability": 0.70, "similarity_boost": 0.78, "style": 0.0, "use_speaker_boost": False, "speed": 1.06},
         "Offer valid across Jira, Confluence, Bitbucket, and Rovo. Spot L4 pricing averages "
         "1.1 cents per run in customer cloud; evaluation sandbox is zero dollars. "
         "Side effects may include shipping on Friday afternoon and ecstatic finance teams. Void where prohibited.",
@@ -136,9 +137,9 @@ CLIPS = [
 ]
 
 STUDIO_SFX = [
-    ("sfx_buzzer.mp3", "Short classic TV game show wrong-answer buzzer, clean studio broadcast sound effect", 0.7),
+    ("sfx_buzzer.mp3", "Clean soft low two-tone marimba fail chime, television studio notification, no distortion", 0.6),
     ("sfx_kaching.mp3", "Crisp vintage mechanical cash register bell ka-ching, clean studio foley", 0.9),
-    ("sfx_fanfare.mp3", "Short bright upbeat television show brass horn fanfare sting, major triad, clean studio audio", 1.5),
+    ("sfx_fanfare.mp3", "Short bright upbeat television show brass horn fanfare sting, major triad, clean studio audio", 1.4),
     ("sfx_ding.mp3", "Bright clean studio bell chime ding, television commercial approval sound", 0.8),
 ]
 
