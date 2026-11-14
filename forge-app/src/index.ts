@@ -10,8 +10,11 @@ import {
 import {
   deleteGcpGpuInstance,
   dispatchGcpSpotGpuRun,
+  isCpuTier,
   mintGcpAccessToken,
 } from './gcp/computeClient';
+import { checkGpuQuota } from './gcp/quotaCheck';
+import { blockStaleRun, staleRunReason } from './runs/staleRuns';
 import {
   createPlaytestBugInJira,
   postBenchmarkCommentToJira,
@@ -74,7 +77,7 @@ async function executeGpuRunForIssue(params: {
     throw new Error('Describe what to verify on the GPU (the intent is empty).');
   }
 
-  const [{ sceneName }, config, currentSpend, saSecret, anthropicApiKey, recentFleet] =
+  const [{ sceneName }, config, currentSpend, saSecret, anthropicApiKey, storedFleet] =
     await Promise.all([
       resolveIssuePerformanceSla(normalizedKey),
       getGpuConfig(),
@@ -96,6 +99,7 @@ async function executeGpuRunForIssue(params: {
     );
   }
 
+  const recentFleet = await reapStaleRuns(storedFleet, config);
   const activeRunningCount = recentFleet.filter(
     (r) => r.status === 'RUNNING' && !r.vmTerminated
   ).length;
@@ -121,7 +125,10 @@ async function executeGpuRunForIssue(params: {
     intent,
     mode: config.mode,
     simulated: config.mode !== 'gcp' ? true : undefined,
-    gpuModel: config.mode === 'gcp' ? `${config.gpuType.toUpperCase()} (${config.gcpZone} · Spot, pending)` : 'Evaluation Sandbox (no GPU)',
+    gpuModel:
+      config.mode === 'gcp'
+        ? `${isCpuTier(config) ? 'CPU · software Vulkan' : config.gpuType.toUpperCase()} (${config.gcpZone} · Spot, pending)`
+        : 'Evaluation Sandbox (no GPU)',
     status: 'RUNNING',
     phase: 'planning',
     avgFps: 0,
@@ -150,6 +157,29 @@ async function executeGpuRunForIssue(params: {
   });
 
   return { run: pendingRun, runs, sprintSpendUsd: currentSpend };
+}
+
+/**
+ * Blocks RUNNING runs that can no longer finish (VM gone past its TTL without a
+ * callback, or a lost planning event) and returns the list with those runs updated.
+ */
+async function reapStaleRuns(
+  runs: GpuBenchmarkRun[],
+  config: GpuConfig
+): Promise<GpuBenchmarkRun[]> {
+  const result: GpuBenchmarkRun[] = [];
+  for (const run of runs) {
+    const reason = staleRunReason(run, config);
+    if (!reason) {
+      result.push(run);
+      continue;
+    }
+    const blocked = blockStaleRun(run, reason);
+    console.warn(`[FrameGate] Blocking stale run ${run.runId} on ${run.issueKey}: ${reason}`);
+    await saveIssueRun(run.issueKey, blocked);
+    result.push(blocked);
+  }
+  return result;
 }
 
 /** Marks a queued run as failed so the gate blocks with the real reason. */
@@ -280,12 +310,13 @@ resolver.define('getIssueDashboard', async ({ payload, context }) => {
     .trim()
     .toUpperCase();
 
-  const [{ sla, sceneName, issueSummary }, config, sprintSpendUsd, runs] = await Promise.all([
+  const [{ sla, sceneName, issueSummary }, config, sprintSpendUsd, storedRuns] = await Promise.all([
     resolveIssuePerformanceSla(issueKey),
     getGpuConfig(),
     getSprintSpendUsd(),
     getIssueRuns(issueKey),
   ]);
+  const runs = await reapStaleRuns(storedRuns, config);
 
   return {
     issueKey,
@@ -456,13 +487,14 @@ resolver.define('stopGpuInstance', async ({ payload }) => {
 });
 
 resolver.define('getAdminConfig', async () => {
-  const [config, sprintSpendUsd, callbackSecret, recentFleetRuns, projectSpend] = await Promise.all([
+  const [config, sprintSpendUsd, callbackSecret, storedFleet, projectSpend] = await Promise.all([
     getGpuConfig(),
     getSprintSpendUsd(),
     getOrCreateCallbackSecret(),
     getRecentFleetRuns(),
     getProjectSpendBreakdown(),
   ]);
+  const recentFleetRuns = await reapStaleRuns(storedFleet, config);
   let webtriggerUrl = '';
   try {
     webtriggerUrl = await webTrigger.getUrl('gpu-telemetry-callback');
@@ -548,10 +580,21 @@ resolver.define('verifyCloudConnection', async ({ payload }) => {
         message: `OAuth2 token minted, but Compute Engine zone check returned HTTP ${res.status}: ${txt.slice(0, 160)}`,
       };
     }
+    if (gpuType === 'cpu-software') {
+      return {
+        ok: true,
+        mode: 'byoc',
+        message: `Verified IAM & Compute Engine access on project "${projectId}" (${zone}) for the CPU tier (software Vulkan, no GPU quota needed) with hypervisor TTL auto-delete.`,
+      };
+    }
+    const quota = await checkGpuQuota({ token, projectId, zone, gpuType });
+    if (!quota.ok) {
+      return { ok: false, mode: 'byoc', message: quota.message };
+    }
     return {
       ok: true,
       mode: 'byoc',
-      message: `Verified IAM & Compute Engine access on project "${projectId}" (${zone}) for Spot ${gpuType.toUpperCase()} with hypervisor TTL auto-delete.`,
+      message: `Verified IAM & Compute Engine access on project "${projectId}" (${zone}) for Spot ${gpuType.toUpperCase()} with hypervisor TTL auto-delete. ${quota.message}`,
     };
   } catch (err) {
     return {

@@ -606,15 +606,22 @@ export function AdminControlPlaneView() {
                       onChange={(e) =>
                         setConfig({
                           ...config,
-                          gpuType: e.target.value as 'nvidia-l4' | 'nvidia-tesla-t4',
+                          gpuType: e.target.value as GpuConfig['gpuType'],
                           machineType:
-                            e.target.value === 'nvidia-l4' ? 'g2-standard-4' : 'n1-standard-4',
+                            e.target.value === 'nvidia-l4'
+                              ? 'g2-standard-4'
+                              : e.target.value === 'cpu-software'
+                                ? 'e2-standard-4'
+                                : 'n1-standard-4',
                         })
                       }
                     >
                       <option value="nvidia-l4">NVIDIA L4 · 24 GB VRAM (~$0.24/hr Spot)</option>
                       <option value="nvidia-tesla-t4">
                         NVIDIA T4 · 16 GB VRAM (~$0.11/hr Spot)
+                      </option>
+                      <option value="cpu-software">
+                        CPU only · software Vulkan, no GPU quota (~$0.04/hr Spot)
                       </option>
                     </select>
                   </div>

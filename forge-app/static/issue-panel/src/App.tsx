@@ -369,7 +369,10 @@ export function App() {
   const activePlan = currentRun?.plan || null;
   const currentWorkload: WorkloadKind = currentRun?.plan?.workloadKind || '3d-scene-benchmark';
   const maxP99Sla = sla?.maxP99LatencyMs ?? 45.0;
-  const gpuShortLabel = (config?.gpuType || 'nvidia-l4').replace('nvidia-', '').toUpperCase();
+  const gpuShortLabel =
+    config?.gpuType === 'cpu-software'
+      ? 'CPU'
+      : (config?.gpuType || 'nvidia-l4').replace('nvidia-', '').toUpperCase();
 
   const handleTogglePlanDrawer = () => {
     setOpenDrawer(openDrawer === 'plan' ? 'none' : 'plan');

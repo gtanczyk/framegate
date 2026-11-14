@@ -1,5 +1,6 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { createHash } from 'node:crypto';
+import { vmHourlyUsd } from '../gcp/computeClient';
 import {
   ArtifactKind,
   BenchmarkParams,
@@ -142,7 +143,7 @@ export function sanitizePlannerDecisions(raw: unknown): IntentDecisions {
 
 /** Rough Spot price per VM-hour, used only for the pre-run estimate (the run reports real cost). */
 function hourlyUsd(config: GpuConfig): number {
-  return config.machineType.startsWith('g2-') ? 0.28 : 0.18;
+  return vmHourlyUsd(config);
 }
 
 /** Builds the executable plan from validated decisions. Describes what the runner really does. */

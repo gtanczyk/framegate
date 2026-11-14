@@ -8,6 +8,20 @@ interface ServiceAccountJson {
   project_id?: string;
 }
 
+/** CPU-only tier: no GPU attached, Godot renders on lavapipe (software Vulkan). */
+export function isCpuTier(config: Pick<GpuConfig, 'gpuType'>): boolean {
+  return config.gpuType === 'cpu-software';
+}
+
+/** Rough Spot price per VM-hour, used for estimates (the runner reports real duration). */
+export function vmHourlyUsd(config: Pick<GpuConfig, 'gpuType' | 'machineType'>): number {
+  if (isCpuTier(config)) return 0.04;
+  return config.machineType.startsWith('g2-') ? 0.28 : 0.18;
+}
+
+/** Plain Ubuntu boot image for the CPU tier; Docker is installed by the startup script. */
+export const CPU_VM_SOURCE_IMAGE = 'projects/ubuntu-os-cloud/global/images/family/ubuntu-2204-lts';
+
 function base64UrlEncode(input: string | Buffer): string {
   return Buffer.from(input)
     .toString('base64')
@@ -86,6 +100,29 @@ export function shellQuote(value: string): string {
 const DEFAULT_VM_SOURCE_IMAGE =
   'projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580';
 
+const GPU_HOST_SETUP = `# Wait for the NVIDIA driver (installed on first boot on some images).
+for i in $(seq 1 60); do nvidia-smi >/dev/null 2>&1 && break; sleep 5; done
+if ! nvidia-smi >/dev/null 2>&1; then
+  report_failure "GPU VM booted but nvidia-smi is not available (driver missing on the boot image)."
+  shutdown -h now; exit 1
+fi
+if ! docker info 2>/dev/null | grep -qi nvidia; then
+  nvidia-ctk runtime configure --runtime=docker >/dev/null 2>&1 && systemctl restart docker || true
+fi
+`;
+
+const CPU_HOST_SETUP = `# CPU tier: no GPU. Install Docker on the stock Ubuntu image if it is missing.
+if ! command -v docker >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq docker.io && break; sleep 5; done
+  systemctl start docker || true
+fi
+if ! command -v docker >/dev/null 2>&1; then
+  report_failure "CPU VM booted but Docker could not be installed."
+  shutdown -h now; exit 1
+fi
+`;
+
 export function buildRunnerStartupScript(params: {
   config: GpuConfig;
   runId: string;
@@ -100,7 +137,8 @@ export function buildRunnerStartupScript(params: {
   const { config, runId, issueKey, buildId, sceneName, callbackUrl, callbackSecret, plan } = params;
   const planB64 = plan ? Buffer.from(JSON.stringify(plan), 'utf8').toString('base64') : '';
   const ttlMinutes = Math.max(1, Number(config.defaultTtlMinutes) || 10);
-  const hourlyUsd = config.machineType.startsWith('g2-') ? 0.28 : 0.18;
+  const hourlyUsd = vmHourlyUsd(config);
+  const cpuTier = isCpuTier(config);
 
   // Every value is single-quoted: issue summaries and intents are user-controlled text.
   const env: Record<string, string> = {
@@ -141,22 +179,13 @@ report_failure() {
     -H "X-Framegate-Signature: $sig" --data-binary "$body" || true
 }
 
-# Wait for the NVIDIA driver (installed on first boot on some images).
-for i in $(seq 1 60); do nvidia-smi >/dev/null 2>&1 && break; sleep 5; done
-if ! nvidia-smi >/dev/null 2>&1; then
-  report_failure "GPU VM booted but nvidia-smi is not available (driver missing on the boot image)."
-  shutdown -h now; exit 1
-fi
-if ! docker info 2>/dev/null | grep -qi nvidia; then
-  nvidia-ctk runtime configure --runtime=docker >/dev/null 2>&1 && systemctl restart docker || true
-fi
-
+${cpuTier ? CPU_HOST_SETUP : GPU_HOST_SETUP}
 if ! docker pull "$RUNNER_IMAGE"; then
   report_failure "Could not pull runner image $RUNNER_IMAGE (is the package public / the name correct?)."
   shutdown -h now; exit 1
 fi
 
-docker run --rm --gpus all ${dockerEnv} "$RUNNER_IMAGE"
+docker run --rm ${cpuTier ? '' : '--gpus all '}${dockerEnv} "$RUNNER_IMAGE"
 rc=$?
 # The runner exits 0 once its callback (success or failure) was delivered.
 if [ "$rc" -ne 0 ]; then
@@ -181,6 +210,13 @@ export function buildSpotGpuInstancePayload(params: {
 }) {
   const { config, instanceName, issueKey } = params;
   const startupScript = buildRunnerStartupScript(params);
+  const cpuTier = isCpuTier(config);
+  const defaultImage = cpuTier ? CPU_VM_SOURCE_IMAGE : DEFAULT_VM_SOURCE_IMAGE;
+  // A GPU boot image configured for the GPU tiers does not apply to the CPU tier.
+  const sourceImage =
+    cpuTier && (!config.vmSourceImage || config.vmSourceImage === DEFAULT_VM_SOURCE_IMAGE)
+      ? CPU_VM_SOURCE_IMAGE
+      : config.vmSourceImage || defaultImage;
 
   const baseBody: Record<string, unknown> = {
     name: instanceName,
@@ -199,8 +235,8 @@ export function buildSpotGpuInstancePayload(params: {
         boot: true,
         autoDelete: true,
         initializeParams: {
-          diskSizeGb: '100',
-          sourceImage: config.vmSourceImage || DEFAULT_VM_SOURCE_IMAGE,
+          diskSizeGb: cpuTier ? '30' : '100',
+          sourceImage,
         },
       },
     ],
@@ -212,7 +248,7 @@ export function buildSpotGpuInstancePayload(params: {
     ],
     metadata: {
       items: [
-        { key: 'install-nvidia-driver', value: 'True' },
+        ...(cpuTier ? [] : [{ key: 'install-nvidia-driver', value: 'True' }]),
         { key: 'startup-script', value: startupScript },
       ],
     },
@@ -223,7 +259,7 @@ export function buildSpotGpuInstancePayload(params: {
   };
 
   // g2-standard-* already includes an attached NVIDIA L4 GPU; n1-standard-* attaches guestAccelerators explicitly
-  if (config.machineType.startsWith('n1-')) {
+  if (!cpuTier && config.machineType.startsWith('n1-')) {
     baseBody.guestAccelerators = [
       {
         acceleratorCount: 1,
@@ -274,7 +310,62 @@ export async function dispatchGcpSpotGpuRun(params: {
     throw new Error(`GCP Compute Engine API returned ${res.status}: ${errText}`);
   }
 
+  // instances.insert only accepts the request; quota, capacity and image errors arrive
+  // asynchronously on the zone operation. Wait for it so a rejected VM fails the run.
+  const operation = (await res.json().catch(() => ({}))) as ComputeOperation;
+  await waitForZoneOperation({
+    token,
+    projectId: params.config.gcpProjectId,
+    zone: params.config.gcpZone,
+    operation,
+  });
+
   return { instanceName };
+}
+
+export interface ComputeOperation {
+  name?: string;
+  status?: 'PENDING' | 'RUNNING' | 'DONE';
+  error?: { errors?: { code?: string; message?: string }[] };
+}
+
+/** Human-readable failure of a finished Compute Engine operation, or undefined when it succeeded. */
+export function describeOperationError(op: ComputeOperation): string | undefined {
+  const errors = op.error?.errors || [];
+  if (errors.length === 0) return undefined;
+  return errors.map((e) => [e.code, e.message].filter(Boolean).join(': ')).join('; ');
+}
+
+export async function waitForZoneOperation(params: {
+  token: string;
+  projectId: string;
+  zone: string;
+  operation: ComputeOperation;
+  timeoutMs?: number;
+  pollMs?: number;
+}): Promise<void> {
+  let op = params.operation;
+  const deadline = Date.now() + (params.timeoutMs ?? 90_000);
+  while (op.status !== 'DONE' && op.name && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, params.pollMs ?? 3000));
+    // operations/wait blocks server-side for up to ~2 minutes, returning early when DONE.
+    const waitUrl = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
+      params.projectId
+    )}/zones/${encodeURIComponent(params.zone)}/operations/${encodeURIComponent(op.name)}/wait`;
+    const res = await fetch(waitUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${params.token}` },
+    });
+    if (!res.ok) {
+      // Cannot observe the operation; do not fail a VM that may be booting fine.
+      return;
+    }
+    op = (await res.json()) as ComputeOperation;
+  }
+  const failure = describeOperationError(op);
+  if (failure) {
+    throw new Error(`GCP rejected the VM: ${failure}`);
+  }
 }
 
 export async function deleteGcpGpuInstance(params: {
