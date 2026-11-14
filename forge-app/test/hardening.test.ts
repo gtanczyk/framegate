@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  benchTimeoutSec,
+  buildRunnerStartupScript,
   buildSpotGpuInstancePayload,
   CPU_VM_SOURCE_IMAGE,
   describeOperationError,
@@ -162,5 +164,31 @@ describe('FrameGate CPU tier (software Vulkan)', () => {
     assert.doesNotMatch(script, /nvidia-smi/);
     assert.match(script, /apt-get install -y -qq docker.io/);
     assert.match(script, /GPU_HOURLY_USD='0.04'/);
+  });
+});
+
+describe('FrameGate runner time budget', () => {
+  it('keeps the Godot timeout inside the VM TTL', () => {
+    assert.equal(benchTimeoutSec(15, true), 600);
+    assert.equal(benchTimeoutSec(10, false), 450);
+    assert.equal(benchTimeoutSec(2, true), 60);
+  });
+
+  it('shrinks the scene benchmark for the CPU tier and exports the timeout', () => {
+    const script = buildRunnerStartupScript({
+      config: { ...DEFAULT_GPU_CONFIG, gpuType: 'cpu-software', machineType: 'e2-standard-4', defaultTtlMinutes: 15 },
+      runId: 'r',
+      issueKey: 'AG-10',
+      buildId: 'main',
+      sceneName: 's',
+      callbackUrl: 'https://x',
+      callbackSecret: 'sec',
+      plan: { workloadKind: '3d-scene-benchmark', benchmark: { resolution: '1920x1080', frames: 600 } },
+    });
+    assert.match(script, /FRAMEGATE_BENCH_TIMEOUT_SEC='600'/);
+    const b64 = /PLAN_JSON_B64='([^']*)'/.exec(script)?.[1] || '';
+    const plan = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+    assert.equal(plan.benchmark.resolution, '640x360');
+    assert.equal(plan.benchmark.frames, 120);
   });
 });

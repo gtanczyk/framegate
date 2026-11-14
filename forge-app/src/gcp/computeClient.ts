@@ -100,6 +100,28 @@ export function shellQuote(value: string): string {
 const DEFAULT_VM_SOURCE_IMAGE =
   'projects/deeplearning-platform-release/global/images/family/common-cu129-ubuntu-2204-nvidia-580';
 
+/** Seconds of VM life reserved for boot, Docker setup, image pull and the callback. */
+const HOST_OVERHEAD_SEC = { gpu: 150, cpu: 300 };
+
+/** Per-Godot-invocation timeout that leaves room for the callback before the hard TTL. */
+export function benchTimeoutSec(ttlMinutes: number, cpuTier: boolean): number {
+  const budget = ttlMinutes * 60 - (cpuTier ? HOST_OVERHEAD_SEC.cpu : HOST_OVERHEAD_SEC.gpu);
+  return Math.max(60, Math.floor(budget));
+}
+
+/**
+ * Software Vulkan renders a 1080p scene at a few FPS, so the CPU tier benchmarks a short,
+ * low-resolution pass instead of the GPU defaults (1920x1080, 120 + 600 frames).
+ */
+export const CPU_BENCHMARK = { resolution: '640x360', warmupFrames: 20, frames: 120, videoSeconds: 2 };
+
+export function withCpuBenchmarkBudget(plan: unknown): unknown {
+  if (!plan || typeof plan !== 'object') return plan;
+  const p = plan as { workloadKind?: string; benchmark?: Record<string, unknown> };
+  if (p.workloadKind && p.workloadKind !== '3d-scene-benchmark') return plan;
+  return { ...p, benchmark: { ...(p.benchmark || {}), ...CPU_BENCHMARK } };
+}
+
 const GPU_HOST_SETUP = `# Wait for the NVIDIA driver (installed on first boot on some images).
 for i in $(seq 1 60); do nvidia-smi >/dev/null 2>&1 && break; sleep 5; done
 if ! nvidia-smi >/dev/null 2>&1; then
@@ -134,7 +156,8 @@ export function buildRunnerStartupScript(params: {
   plan?: unknown;
   projectRepoToken?: string;
 }): string {
-  const { config, runId, issueKey, buildId, sceneName, callbackUrl, callbackSecret, plan } = params;
+  const { config, runId, issueKey, buildId, sceneName, callbackUrl, callbackSecret } = params;
+  const plan = isCpuTier(config) ? withCpuBenchmarkBudget(params.plan) : params.plan;
   const planB64 = plan ? Buffer.from(JSON.stringify(plan), 'utf8').toString('base64') : '';
   const ttlMinutes = Math.max(1, Number(config.defaultTtlMinutes) || 10);
   const hourlyUsd = vmHourlyUsd(config);
@@ -153,6 +176,8 @@ export function buildRunnerStartupScript(params: {
     PROJECT_SUBDIR: config.projectSubdir || '',
     PROJECT_REPO_TOKEN: params.projectRepoToken || '',
     GPU_HOURLY_USD: String(hourlyUsd),
+    // Godot must give up (and report) before the hypervisor deletes the VM at its TTL.
+    FRAMEGATE_BENCH_TIMEOUT_SEC: String(benchTimeoutSec(ttlMinutes, cpuTier)),
     NVIDIA_DRIVER_CAPABILITIES: 'all',
   };
   const exports = Object.entries(env)
