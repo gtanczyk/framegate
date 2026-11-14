@@ -5,7 +5,7 @@ shader_type spatial;
 render_mode cull_disabled;
 
 uniform vec4 deep_color : source_color = vec4(0.02, 0.10, 0.18, 1.0);
-uniform vec4 shallow_color : source_color = vec4(0.10, 0.38, 0.45, 1.0);
+uniform vec4 shallow_color : source_color = vec4(0.45, 0.20, 0.10, 1.0);
 uniform float wave_height = 0.35;
 uniform int RAYMARCH_STEPS = 24;
 
