@@ -74,8 +74,9 @@ export interface GpuConfig {
   billingMode?: BillingMode;
   gcpProjectId: string;
   gcpZone: string;
-  gpuType: 'nvidia-l4' | 'nvidia-tesla-t4';
-  machineType: 'g2-standard-4' | 'n1-standard-4';
+  /** `cpu-software` runs the same pipeline on a CPU-only VM with lavapipe (software Vulkan). */
+  gpuType: 'nvidia-l4' | 'nvidia-tesla-t4' | 'cpu-software';
+  machineType: 'g2-standard-4' | 'n1-standard-4' | 'e2-standard-4';
   runnerImage: string;
   projectRepoUrl?: string;
   projectSubdir?: string;
