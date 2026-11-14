@@ -61,13 +61,8 @@ else
   echo "   Aplikacja posiada już zarejestrowane app.id."
 fi
 
-# Planner intencji działa na Claude Managed Agents: klucz jest wymagany.
-if [[ -n "${ANTHROPIC_API_KEY:-}" ]]; then
-  ${FORGE_CMD} variables set --encrypt -e development ANTHROPIC_API_KEY "${ANTHROPIC_API_KEY}"
-else
-  echo "⚠️ ANTHROPIC_API_KEY nie jest ustawiony w tym shellu. Jeśli zmienna Forge nie została ustawiona wcześniej,"
-  echo "   aplikacja odrzuci każdy run. Ustaw: export ANTHROPIC_API_KEY=... i uruchom ponownie."
-fi
+# Klucz ANTHROPIC_API_KEY ustawia administrator Jiry per-instalacja w panelu
+# Jira Settings -> Apps -> FrameGate Compute & FinOps (Forge Secret Storage, zero infry vendora).
 
 echo "▶ [3/5] Wdrażanie aplikacji do chmury Atlassian Forge (development)..."
 ${FORGE_CMD} deploy --non-interactive -e development

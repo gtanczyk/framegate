@@ -255,6 +255,8 @@ export function AdminControlPlaneView() {
   };
 
   const [repoToken, setRepoToken] = useState('');
+  const [anthropicKey, setAnthropicKey] = useState('');
+  const [verifyingPlanner, setVerifyingPlanner] = useState(false);
 
   const handleCopyField = async (key: string, val: string) => {
     if (!val) return;
@@ -274,18 +276,36 @@ export function AdminControlPlaneView() {
         config,
         serviceAccountJson: saJson,
         projectRepoToken: repoToken,
+        anthropicApiKey: anthropicKey,
       });
       setConfig(res.config);
       setSaJson('');
       setRepoToken('');
+      setAnthropicKey('');
       setBanner({
         ok: true,
-        text: 'Saved Compute, FinOps guardrails, and encrypted credentials in Forge KVS.',
+        text: 'Saved Compute, FinOps guardrails, and encrypted BYOK/BYOC credentials in Forge Secret Storage.',
       });
     } catch (err) {
       setBanner({ ok: false, text: (err as Error).message });
     } finally {
       setSaving(false);
+    }
+  };
+
+  const handleVerifyPlanner = async () => {
+    setVerifyingPlanner(true);
+    setBanner(null);
+    try {
+      const res = await callBackend<{ ok: boolean; message: string }>('verifyPlannerKey', {
+        anthropicApiKey: anthropicKey,
+        plannerModel: config.plannerModel,
+      });
+      setBanner({ ok: res.ok, text: res.message });
+    } catch (err) {
+      setBanner({ ok: false, text: (err as Error).message });
+    } finally {
+      setVerifyingPlanner(false);
     }
   };
 
@@ -627,7 +647,70 @@ export function AdminControlPlaneView() {
               </div>
             </div>
 
-            {/* 3. BYOC Cloud Credentials & Bitbucket HMAC Bridge */}
+            {/* 3. BYOK Intent Planner (Customer Anthropic Account · Zero Vendor Infra) */}
+            <div className="fg-panel" style={{ padding: 12 }}>
+              <div className="fg-row" style={{ marginBottom: 6 }}>
+                <strong style={{ fontSize: 12.5 }}>
+                  BYOK Intent Planner (Claude Managed Agents · Customer Anthropic Account)
+                </strong>
+                <span
+                  className={`fg-pill mono ${config.hasAnthropicApiKey ? 'fg-pill-pass' : 'fg-pill-warn'}`}
+                >
+                  Anthropic Key: {config.hasAnthropicApiKey ? 'Stored (Encrypted)' : 'Not Set'}
+                </span>
+              </div>
+              <p style={{ margin: '0 0 8px', fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                Zero vendor infrastructure: FrameGate stores your workspace&apos;s{' '}
+                <code className="mono">ANTHROPIC_API_KEY</code> encrypted per Jira installation via
+                Forge Secret Storage (<code className="mono">kvs.setSecret</code>) and provisions
+                the planner agent directly inside your own Anthropic account.
+              </p>
+
+              <div
+                style={{
+                  display: 'grid',
+                  gap: 8,
+                  gridTemplateColumns: '2fr 1fr auto',
+                  alignItems: 'end',
+                }}
+              >
+                <div>
+                  <label className="fg-field-label">
+                    Anthropic API Key (Write-only · Stored per installation via Forge kvs.setSecret)
+                  </label>
+                  <input
+                    className="fg-input mono"
+                    type="password"
+                    placeholder={
+                      config.hasAnthropicApiKey
+                        ? '•••••••• (encrypted key stored — paste to rotate)'
+                        : 'sk-ant-api03-...'
+                    }
+                    value={anthropicKey}
+                    onChange={(e) => setAnthropicKey(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <label className="fg-field-label">Planner Model</label>
+                  <input
+                    className="fg-input mono"
+                    placeholder="claude-opus-5-5"
+                    value={config.plannerModel || 'claude-opus-5-5'}
+                    onChange={(e) => setConfig({ ...config, plannerModel: e.target.value })}
+                  />
+                </div>
+                <button
+                  type="button"
+                  className="fg-btn"
+                  disabled={verifyingPlanner}
+                  onClick={handleVerifyPlanner}
+                >
+                  {verifyingPlanner ? 'Checking Key...' : 'Verify Anthropic Key'}
+                </button>
+              </div>
+            </div>
+
+            {/* 4. BYOC Cloud Credentials & Bitbucket HMAC Bridge */}
             <div className="fg-panel" style={{ padding: 12 }}>
               <div className="fg-row" style={{ marginBottom: 8 }}>
                 <strong style={{ fontSize: 12.5 }}>

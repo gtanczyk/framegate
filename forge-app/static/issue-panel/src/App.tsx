@@ -521,11 +521,36 @@ export function App() {
               </span>
             )}
           </div>
-          <span className="fg-pill fg-pill-accent mono">
+          <span
+            className={`fg-pill mono ${config?.hasAnthropicApiKey === false ? 'fg-pill-warn' : 'fg-pill-accent'}`}
+          >
             Planner: Claude managed agent
-            {currentRun?.plan?.plannerInspectedRepository ? ' · repository inspected' : ''}
+            {config?.hasAnthropicApiKey === false
+              ? ' · key required in Admin'
+              : currentRun?.plan?.plannerInspectedRepository
+                ? ' · repository inspected'
+                : ''}
           </span>
         </div>
+
+        {config?.hasAnthropicApiKey === false && (
+          <div
+            style={{
+              margin: '8px 14px 0',
+              padding: '8px 12px',
+              borderRadius: 6,
+              fontSize: 12,
+              border: '1px solid var(--warn-border)',
+              background: 'var(--warn-bg)',
+              color: 'var(--warn-fg)',
+            }}
+          >
+            <strong>Admin setup required (BYOK · 0% vendor infra):</strong> A Jira administrator
+            must configure your workspace&apos;s <code className="mono">ANTHROPIC_API_KEY</code> in{' '}
+            <strong>Jira Settings &rarr; Apps &rarr; FrameGate Compute &amp; FinOps</strong> before
+            running the intent planner.
+          </div>
+        )}
 
         {/* Natural Language Intent Composer */}
         <div className="fg-composer">

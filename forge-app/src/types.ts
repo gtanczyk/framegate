@@ -130,6 +130,14 @@ export interface GpuConfig {
   artifactRetentionDays?: number;
   defaultTtlMinutes: number;
   hasServiceAccountSecret?: boolean;
+  /** True when the Jira admin stored an encrypted ANTHROPIC_API_KEY for this installation. */
+  hasAnthropicApiKey?: boolean;
+  /** Claude model used by the installation's Managed Agent intent planner. */
+  plannerModel?: string;
+  /** Optional pre-provisioned Managed Agent id in the customer's Anthropic account. */
+  plannerAgentId?: string;
+  /** Optional pre-provisioned Managed Agent environment id in the customer's Anthropic account. */
+  plannerEnvironmentId?: string;
   webtriggerUrl?: string;
   callbackSecret?: string;
 }

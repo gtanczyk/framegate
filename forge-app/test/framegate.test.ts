@@ -288,16 +288,30 @@ describe('FrameGate Managed-Agent Intent Planner', () => {
     assert.equal(session.initial_events.length, 1);
     assert.equal((calls.sent[0].events as Array<{ type: string }>)[0].type, 'user.custom_tool_result');
 
-    // Agent + environment are provisioned once and reused.
+    // Agent + environment are provisioned once and reused when the customer key is unchanged.
     await synthesizeGpuExecutionPlan(planCtx, { client, registry, env: {}, pollIntervalMs: 1 });
     assert.equal(calls.agentsCreated, 1);
     assert.equal(calls.environmentsCreated, 1);
+
+    // Rotating the admin's BYOK ANTHROPIC_API_KEY provisions a fresh agent + environment in the new account.
+    await synthesizeGpuExecutionPlan(planCtx, {
+      client,
+      registry,
+      apiKey: 'sk-ant-rotated-customer-key',
+      env: {},
+      pollIntervalMs: 1,
+    });
+    assert.equal(calls.agentsCreated, 2);
+    assert.equal(calls.environmentsCreated, 2);
   });
 
-  it('refuses to plan without ANTHROPIC_API_KEY (no keyword fallback)', async () => {
+  it('refuses to plan without an admin-configured ANTHROPIC_API_KEY (no keyword fallback)', async () => {
     await assert.rejects(
       synthesizeGpuExecutionPlan(planCtx, { registry: memoryRegistry(), env: {} }),
-      (err: Error) => err instanceof PlannerError && /ANTHROPIC_API_KEY/.test(err.message)
+      (err: Error) =>
+        err instanceof PlannerError &&
+        /ANTHROPIC_API_KEY/.test(err.message) &&
+        /FrameGate Compute & FinOps/.test(err.message)
     );
   });
 

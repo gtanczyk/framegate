@@ -90,6 +90,10 @@ export interface GpuConfig {
   artifactRetentionDays?: number;
   defaultTtlMinutes: number;
   hasServiceAccountSecret?: boolean;
+  hasAnthropicApiKey?: boolean;
+  plannerModel?: string;
+  plannerAgentId?: string;
+  plannerEnvironmentId?: string;
   webtriggerUrl?: string;
   callbackSecret?: string;
 }

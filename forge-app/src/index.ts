@@ -2,7 +2,7 @@ import Resolver from '@forge/resolver';
 import { AsyncEvent, Queue } from '@forge/events';
 import { randomBytes } from 'node:crypto';
 import { webTrigger } from '@forge/api';
-import { synthesizeGpuExecutionPlan } from './agent/intentPlanner';
+import { synthesizeGpuExecutionPlan, verifyAnthropicPlannerKey } from './agent/intentPlanner';
 import {
   resolveConfluencePageSlaAndIssue,
   resolveIssuePerformanceSla,
@@ -22,6 +22,7 @@ import { evaluateWorkflowTransitionGate } from './jira/workflowValidator';
 import { createSandboxBenchmarkRun } from './sandbox/demoRuns';
 import {
   clearIssueRuns,
+  getAnthropicApiKey,
   getGcpServiceAccountSecret,
   getGpuConfig,
   getIssueRuns,
@@ -72,19 +73,22 @@ async function executeGpuRunForIssue(params: {
   if (!intent) {
     throw new Error('Describe what to verify on the GPU (the intent is empty).');
   }
-  if (!process.env.ANTHROPIC_API_KEY?.trim()) {
+
+  const [{ sceneName }, config, currentSpend, saSecret, anthropicApiKey, recentFleet] =
+    await Promise.all([
+      resolveIssuePerformanceSla(normalizedKey),
+      getGpuConfig(),
+      getSprintSpendUsd(),
+      getGcpServiceAccountSecret(),
+      getAnthropicApiKey(),
+      getRecentFleetRuns(),
+    ]);
+
+  if (!anthropicApiKey) {
     throw new Error(
-      'ANTHROPIC_API_KEY is not configured. The intent planner runs on a Claude Managed Agent; set the key with `forge variables set --encrypt ANTHROPIC_API_KEY <key>` and redeploy.'
+      'ANTHROPIC_API_KEY is not configured for this Jira site. A Jira administrator must save their own Anthropic API key in Jira Settings -> Apps -> FrameGate Compute & FinOps (stored encrypted per installation; zero vendor infrastructure).'
     );
   }
-
-  const [{ sceneName }, config, currentSpend, saSecret, recentFleet] = await Promise.all([
-    resolveIssuePerformanceSla(normalizedKey),
-    getGpuConfig(),
-    getSprintSpendUsd(),
-    getGcpServiceAccountSecret(),
-    getRecentFleetRuns(),
-  ]);
 
   if (config.hardCapStop !== false && currentSpend >= config.sprintBudgetUsd) {
     throw new Error(
@@ -171,13 +175,15 @@ export async function planAndDispatchFn(event: AsyncEvent<QueuedRun>) {
   const job = event.body;
   const { issueKey, runId } = job;
   try {
-    const [{ sla, sceneName }, config, saSecret, projectRepoToken, existingRuns] = await Promise.all([
-      resolveIssuePerformanceSla(issueKey),
-      getGpuConfig(),
-      getGcpServiceAccountSecret(),
-      getProjectRepoToken(),
-      getIssueRuns(issueKey),
-    ]);
+    const [{ sla, sceneName }, config, saSecret, projectRepoToken, anthropicApiKey, existingRuns] =
+      await Promise.all([
+        resolveIssuePerformanceSla(issueKey),
+        getGpuConfig(),
+        getGcpServiceAccountSecret(),
+        getProjectRepoToken(),
+        getAnthropicApiKey(),
+        getIssueRuns(issueKey),
+      ]);
     const pending = existingRuns.find((r) => r.runId === runId);
     if (!pending || pending.status !== 'RUNNING') {
       return; // cleared or force-stopped while queued
@@ -194,7 +200,7 @@ export async function planAndDispatchFn(event: AsyncEvent<QueuedRun>) {
         originSurface: job.originSurface,
         projectRepoToken,
       },
-      { registry: plannerRegistry }
+      { apiKey: anthropicApiKey, registry: plannerRegistry }
     );
 
     const maxPerRun = config.maxCostPerRunUsd ?? 0.35;
@@ -472,13 +478,14 @@ resolver.define('getAdminConfig', async () => {
 });
 
 resolver.define('saveAdminConfig', async ({ payload }) => {
-  const { config, serviceAccountJson, projectRepoToken } = (payload || {}) as {
+  const { config, serviceAccountJson, projectRepoToken, anthropicApiKey } = (payload || {}) as {
     config: Partial<GpuConfig>;
     serviceAccountJson?: string;
     projectRepoToken?: string;
+    anthropicApiKey?: string;
   };
   const [saved, callbackSecret] = await Promise.all([
-    saveGpuConfig(config, serviceAccountJson, projectRepoToken),
+    saveGpuConfig(config, serviceAccountJson, projectRepoToken, anthropicApiKey),
     getOrCreateCallbackSecret(),
   ]);
   let webtriggerUrl = '';
@@ -488,6 +495,14 @@ resolver.define('saveAdminConfig', async ({ payload }) => {
     // ignore outside deployed context
   }
   return { config: { ...saved, webtriggerUrl, callbackSecret } };
+});
+
+resolver.define('verifyPlannerKey', async ({ payload }) => {
+  const p = (payload || {}) as { anthropicApiKey?: string; plannerModel?: string };
+  const [storedConfig, storedKey] = await Promise.all([getGpuConfig(), getAnthropicApiKey()]);
+  const candidateKey =
+    p.anthropicApiKey && p.anthropicApiKey.trim().length > 0 ? p.anthropicApiKey.trim() : storedKey;
+  return verifyAnthropicPlannerKey(candidateKey, p.plannerModel || storedConfig.plannerModel);
 });
 
 resolver.define('verifyCloudConnection', async ({ payload }) => {

@@ -322,6 +322,8 @@ export interface PlannerRegistry {
 }
 
 export interface PlannerDeps {
+  /** Customer's per-installation Anthropic API key from Forge Secret Storage (BYOK). */
+  apiKey?: string;
   env?: Record<string, string | undefined>;
   registry: PlannerRegistry;
   /** Injected in tests; defaults to a real Anthropic client. */
@@ -331,28 +333,34 @@ export interface PlannerDeps {
 }
 
 /**
- * Resolves the managed agent + environment for the planner.
- * FRAMEGATE_PLANNER_AGENT_ID / FRAMEGATE_PLANNER_ENVIRONMENT_ID pin pre-provisioned resources
- * (infra/setup-planner-agent.mjs). Otherwise they are created on first use and cached; a changed
- * agent definition (prompt, tools, model) provisions a fresh agent.
+ * Resolves the managed agent + environment for the planner inside the customer's Anthropic account.
+ * Admin-configured `plannerAgentId` / `plannerEnvironmentId` (or env vars in CLI scripts) pin
+ * pre-provisioned resources. Otherwise they are created on first use and cached per installation;
+ * changing the prompt, tools, model, or API key provisions a fresh agent automatically.
  */
 export async function ensurePlannerAgent(
   client: Anthropic,
-  deps: PlannerDeps
+  deps: PlannerDeps,
+  config?: Partial<GpuConfig>,
+  resolvedApiKey?: string
 ): Promise<{ agentId: string; environmentId: string; model: string }> {
   const env = deps.env ?? process.env;
-  const model = (env.FRAMEGATE_PLANNER_MODEL || DEFAULT_PLANNER_MODEL).trim();
-  const pinnedAgent = env.FRAMEGATE_PLANNER_AGENT_ID?.trim();
-  const pinnedEnvironment = env.FRAMEGATE_PLANNER_ENVIRONMENT_ID?.trim();
+  const model = (config?.plannerModel || env.FRAMEGATE_PLANNER_MODEL || DEFAULT_PLANNER_MODEL).trim();
+  const pinnedAgent = (config?.plannerAgentId || env.FRAMEGATE_PLANNER_AGENT_ID)?.trim();
+  const pinnedEnvironment = (config?.plannerEnvironmentId || env.FRAMEGATE_PLANNER_ENVIRONMENT_ID)?.trim();
   if (pinnedAgent && pinnedEnvironment) {
     return { agentId: pinnedAgent, environmentId: pinnedEnvironment, model };
   }
 
+  const keyTag = resolvedApiKey
+    ? createHash('sha256').update(resolvedApiKey).digest('hex').slice(0, 12)
+    : 'injected-client';
   const definition = plannerAgentDefinition(model);
-  const definitionHash = createHash('sha256')
+  const specHash = createHash('sha256')
     .update(JSON.stringify([definition, PLANNER_ENVIRONMENT_DEFINITION]))
     .digest('hex')
-    .slice(0, 16);
+    .slice(0, 12);
+  const definitionHash = `${specHash}:${keyTag}`;
   const cached = await deps.registry.get();
   if (cached && cached.definitionHash === definitionHash) {
     return { agentId: cached.agentId, environmentId: cached.environmentId, model };
@@ -360,11 +368,40 @@ export async function ensurePlannerAgent(
 
   const environmentId =
     pinnedEnvironment ||
-    cached?.environmentId ||
+    (cached && cached.definitionHash.endsWith(`:${keyTag}`) ? cached.environmentId : undefined) ||
     (await client.beta.environments.create(PLANNER_ENVIRONMENT_DEFINITION)).id;
   const agentId = pinnedAgent || (await client.beta.agents.create(definition)).id;
   await deps.registry.set({ agentId, environmentId, definitionHash });
   return { agentId, environmentId, model };
+}
+
+/** Verifies the installing admin's BYOK Anthropic API key directly from the Admin Control Plane. */
+export async function verifyAnthropicPlannerKey(
+  rawApiKey: string | undefined,
+  plannerModel?: string
+): Promise<{ ok: boolean; message: string }> {
+  const apiKey = rawApiKey?.trim();
+  if (!apiKey) {
+    return {
+      ok: false,
+      message:
+        'No Anthropic API key configured yet. Paste your workspace sk-ant-... key above and save (stored encrypted per Jira installation via Forge Secret Storage).',
+    };
+  }
+  try {
+    const client = new Anthropic({ apiKey, timeout: 15_000, maxRetries: 1 });
+    await client.models.list({ limit: 1 });
+    const modelLabel = (plannerModel || DEFAULT_PLANNER_MODEL).trim();
+    return {
+      ok: true,
+      message: `Verified customer Anthropic API key (BYOK · 0% vendor infra). Claude Managed Agent planner ready on model "${modelLabel}".`,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      message: `Anthropic API check failed: ${describePlannerError(err)}`,
+    };
+  }
 }
 
 function plannerUserMessage(ctx: IntentPlanningContext, repositoryMounted: boolean): string {
@@ -416,10 +453,10 @@ export async function synthesizeGpuExecutionPlan(
   if (!(ctx.intent || '').trim()) {
     throw new PlannerError('No intent was given; describe what to verify on the GPU.');
   }
-  const apiKey = env.ANTHROPIC_API_KEY?.trim();
+  const apiKey = (deps.apiKey ?? env.ANTHROPIC_API_KEY)?.trim();
   if (!deps.client && !apiKey) {
     throw new PlannerError(
-      'ANTHROPIC_API_KEY is not configured. The intent planner runs on a Claude Managed Agent; set the key with `forge variables set --encrypt ANTHROPIC_API_KEY <key>` and redeploy.'
+      'ANTHROPIC_API_KEY is not configured for this Jira site. A Jira administrator must save their own Anthropic API key in Jira Settings -> Apps -> FrameGate Compute & FinOps (stored encrypted per installation).'
     );
   }
   const client = deps.client ?? new Anthropic({ apiKey, timeout: 30_000, maxRetries: 2 });
@@ -427,7 +464,7 @@ export async function synthesizeGpuExecutionPlan(
   const deadline = Date.now() + (deps.timeoutMs ?? 240_000);
 
   try {
-    const { agentId, environmentId, model } = await ensurePlannerAgent(client, deps);
+    const { agentId, environmentId, model } = await ensurePlannerAgent(client, deps, ctx.config, apiKey);
 
     const repoUrl = ctx.config.projectRepoUrl?.trim();
     const mountRepository = isGithubRepo(repoUrl);

@@ -1,11 +1,14 @@
 #!/usr/bin/env node
-// Optional: pre-provision the FrameGate intent-planner Managed Agent and print the Forge
-// variables that pin it. Without this the Forge app creates the agent on first use and
-// caches the ids in Forge storage, so running this is only needed when you want the agent
-// managed outside the app (or to check that your API key has Managed Agents access).
+// Optional CLI smoke-test: pre-provision the FrameGate intent-planner Managed Agent inside a
+// customer Anthropic workspace to verify Managed Agents access locally.
+//
+// In production, FrameGate uses 100% BYOK (zero vendor infra): each Jira Admin pastes their own
+// workspace sk-ant-... key in Jira Settings -> Apps -> FrameGate Compute & FinOps (stored encrypted
+// per installation via Forge kvs.setSecret), and FrameGate provisions + caches the Managed Agent
+// and Environment automatically on first use.
 //
 //   cd forge-app && npm install
-//   ANTHROPIC_API_KEY=... node --import tsx ../infra/setup-planner-agent.mjs
+//   ANTHROPIC_API_KEY=sk-ant-... node --import tsx ../infra/setup-planner-agent.mjs
 import Anthropic from '@anthropic-ai/sdk';
 import {
   PLANNER_ENVIRONMENT_DEFINITION,
@@ -19,6 +22,6 @@ const environment = await client.beta.environments.create(PLANNER_ENVIRONMENT_DE
 const agent = await client.beta.agents.create(plannerAgentDefinition(model));
 
 console.log(`Created environment ${environment.id} and agent ${agent.id} (model ${model}).`);
-console.log('\nPin them in Forge (run inside forge-app/):');
-console.log(`  forge variables set -e development FRAMEGATE_PLANNER_AGENT_ID ${agent.id}`);
-console.log(`  forge variables set -e development FRAMEGATE_PLANNER_ENVIRONMENT_ID ${environment.id}`);
+console.log('\nFor Jira installations (BYOK):');
+console.log('  Paste your ANTHROPIC_API_KEY in Jira Settings -> Apps -> FrameGate Compute & FinOps.');
+console.log('  FrameGate provisions and caches the Managed Agent automatically per Jira tenant.');

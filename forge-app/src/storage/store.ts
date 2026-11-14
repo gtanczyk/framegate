@@ -9,6 +9,7 @@ const FLEET_RECENT_KEY = 'framegate:fleet-recent:v2';
 const GCP_SA_SECRET_KEY = 'framegate:gcp-service-account-json';
 const CALLBACK_SECRET_KEY = 'framegate:callback-hmac-secret';
 const PROJECT_REPO_TOKEN_KEY = 'framegate:project-repo-token';
+const ANTHROPIC_API_SECRET_KEY = 'framegate:anthropic-api-key';
 
 /** GPU VM boot image with NVIDIA driver, Docker and nvidia-container-toolkit preinstalled. */
 export const DEFAULT_VM_SOURCE_IMAGE =
@@ -33,19 +34,24 @@ export const DEFAULT_GPU_CONFIG: GpuConfig = {
   requireApprovalForA100: true,
   artifactRetentionDays: 14,
   defaultTtlMinutes: 10,
+  plannerModel: 'claude-opus-5-5',
 };
 
 export async function getGpuConfig(): Promise<GpuConfig> {
   const stored = (await kvs.get<Partial<GpuConfig>>(CONFIG_KEY)) || {};
-  const [saSecret, repoToken] = await Promise.all([
+  const [saSecret, repoToken, anthropicKey] = await Promise.all([
     kvs.getSecret<string>(GCP_SA_SECRET_KEY),
     kvs.getSecret<string>(PROJECT_REPO_TOKEN_KEY),
+    kvs.getSecret<string>(ANTHROPIC_API_SECRET_KEY),
   ]);
   const merged: GpuConfig = {
     ...DEFAULT_GPU_CONFIG,
     ...stored,
     hasServiceAccountSecret: Boolean(saSecret && saSecret.trim().length > 10),
     hasProjectRepoToken: Boolean(repoToken && repoToken.trim().length > 0),
+    hasAnthropicApiKey: Boolean(
+      (anthropicKey && anthropicKey.trim().length > 0) || process.env.ANTHROPIC_API_KEY?.trim()
+    ),
   };
   if (!merged.billingMode) {
     merged.billingMode = merged.mode === 'gcp' ? 'byoc' : 'sandbox';
@@ -56,7 +62,8 @@ export async function getGpuConfig(): Promise<GpuConfig> {
 export async function saveGpuConfig(
   partial: Partial<GpuConfig>,
   serviceAccountJson?: string,
-  projectRepoToken?: string
+  projectRepoToken?: string,
+  anthropicApiKey?: string
 ): Promise<GpuConfig> {
   const current = await getGpuConfig();
   const nextMode =
@@ -74,6 +81,7 @@ export async function saveGpuConfig(
   };
   delete next.hasServiceAccountSecret;
   delete next.hasProjectRepoToken;
+  delete next.hasAnthropicApiKey;
   delete next.webtriggerUrl;
   delete next.callbackSecret;
 
@@ -84,11 +92,27 @@ export async function saveGpuConfig(
   if (typeof projectRepoToken === 'string' && projectRepoToken.trim().length > 0) {
     await kvs.setSecret(PROJECT_REPO_TOKEN_KEY, projectRepoToken.trim());
   }
+  if (typeof anthropicApiKey === 'string' && anthropicApiKey.trim().length > 0) {
+    await kvs.setSecret(ANTHROPIC_API_SECRET_KEY, anthropicApiKey.trim());
+  }
   return getGpuConfig();
 }
 
 export async function getProjectRepoToken(): Promise<string | undefined> {
   return kvs.getSecret<string>(PROJECT_REPO_TOKEN_KEY);
+}
+
+/**
+ * Reads the customer's encrypted Anthropic API key set by the Jira admin in
+ * FrameGate Compute & FinOps (falls back to process.env only for local CLI tests).
+ */
+export async function getAnthropicApiKey(): Promise<string | undefined> {
+  const stored = await kvs.getSecret<string>(ANTHROPIC_API_SECRET_KEY);
+  if (stored && stored.trim().length > 0) {
+    return stored.trim();
+  }
+  const envFallback = process.env.ANTHROPIC_API_KEY?.trim();
+  return envFallback || undefined;
 }
 
 const PLANNER_AGENT_KEY = 'framegate:planner-agent:v1';
