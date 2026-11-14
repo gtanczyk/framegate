@@ -218,6 +218,9 @@ export function AdminControlPlaneView() {
   const [verifying, setVerifying] = useState(false);
   const [copiedField, setCopiedField] = useState<string>('');
   const [banner, setBanner] = useState<{ ok: boolean; text: string } | null>(null);
+  const [repoToken, setRepoToken] = useState('');
+  const [anthropicKey, setAnthropicKey] = useState('');
+  const [verifyingPlanner, setVerifyingPlanner] = useState(false);
 
   useEffect(() => {
     callBackend<{
@@ -253,10 +256,6 @@ export function AdminControlPlaneView() {
       mode: nextMode === 'byoc' ? 'gcp' : 'sandbox',
     });
   };
-
-  const [repoToken, setRepoToken] = useState('');
-  const [anthropicKey, setAnthropicKey] = useState('');
-  const [verifyingPlanner, setVerifyingPlanner] = useState(false);
 
   const handleCopyField = async (key: string, val: string) => {
     if (!val) return;
