@@ -65,7 +65,8 @@ fi
 # Jira Settings -> Apps -> FrameGate Compute & FinOps (Forge Secret Storage, zero infry vendora).
 
 echo "▶ [3/5] Wdrażanie aplikacji do chmury Atlassian Forge (development)..."
-${FORGE_CMD} deploy --non-interactive -e development
+${FORGE_CMD} deploy --non-interactive --approve MAJOR_VERSION_RULE -e development \
+  || ${FORGE_CMD} deploy --non-interactive -e development
 
 echo "▶ [4/5] Instalacja / aktualizacja na ${TARGET_SITE}..."
 ${FORGE_CMD} install --non-interactive --confirm-scopes --site "${TARGET_SITE}" --product jira -e development \

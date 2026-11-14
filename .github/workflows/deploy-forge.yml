@@ -78,7 +78,9 @@ jobs:
 
       - name: Deploy Core App to Forge (development)
         working-directory: forge-app
-        run: forge deploy --non-interactive -e development
+        run: |
+          forge deploy --non-interactive --approve MAJOR_VERSION_RULE -e development \
+            || forge deploy --non-interactive -e development
 
       - name: Install / Upgrade on Target Jira & Confluence Site
         working-directory: forge-app
