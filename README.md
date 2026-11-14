@@ -12,7 +12,12 @@
 - **Intent planner (BYOK · 0% vendor infra)**: a Claude Managed Agent (`forge-app/src/agent/intentPlanner.ts`) reads the issue text (English or Polish) and, when the project repository is on GitHub, inspects the repo before submitting a plan. There is no heuristic fallback. The Jira administrator installing FrameGate configures their workspace's own `ANTHROPIC_API_KEY` (and optional model) in **Jira Settings → Apps → FrameGate Compute & FinOps**, where it is stored encrypted per installation via Forge Secret Storage (`kvs.setSecret`).
 - **`.framegate.yml`**: read by the runner from the checked-out branch. `sla` overrides the gate thresholds (FPS, 1% low, VRAM, visual diff %), `benchmark` sets scene, resolution, frame counts, capture frames and baseline ref.
 - **Evaluation Sandbox** is the only simulated path. Its runs are flagged `simulated`, labelled as such in every view, and use no GPU.
-- **Not yet verified end to end**: a run on a real NVIDIA Spot VM. Software Vulkan (llvmpipe) runs are detected and fail the gate as `softwareRendering`.
+- **Verified end to end on GCP (2026-11-14), CPU tier**: Jira issue -> Claude planner -> Spot VM in the customer's project -> runner image pulled anonymously from GHCR -> Godot 4.3 Vulkan render on `llvmpipe` -> HMAC callback -> verdict, Jira attachments and Render Inspector -> VM and disk deleted by FrameGate (about 3 minutes, about $0.002). Software Vulkan runs are detected and fail the gate as `softwareRendering`, so the CPU tier proves the pipeline, not GPU performance.
+- **Not yet verified end to end**: a run on a real NVIDIA Spot VM. New GCP projects start with `GPUS_ALL_REGIONS = 0`; **Verify IAM & GPU Quota** in the admin page reports it, and the CPU tier works without GPU quota.
+
+### Testing without GPU quota
+
+In **Jira Settings -> Apps -> FrameGate Compute & FinOps**, choose **BYOC · Customer Cloud** and set **Default GPU Hardware Tier** to **CPU only · software Vulkan**, with a **Hard VM TTL** of at least 10 minutes. Runs then use an `e2-standard-4` Spot VM with stock Ubuntu: Docker is installed at boot, and Godot renders a short 640x360 pass. The service account needs only `roles/compute.instanceAdmin.v1`.
 
 Run the runner locally (no callback, results written to a folder):
 
@@ -36,7 +41,7 @@ Instead of forcing every workload into a single dashboard, FrameGate synthesizes
   - **BYOC · Customer Cloud (`0%` FrameGate markup):** Spawns ephemeral Spot L4/T4 VMs directly in the customer's GCP project (`~$0.24/hr` Spot). Source code and rendered assets never leave the customer's VPC and GCS lifecycle bucket.
   - **Evaluation Sandbox (`$0.00`):** Instant zero-credential polymorphic runs for Day-0 onboarding and hackathon evaluation.
   - **Managed GPU Credits:** Optional workspace-governed prepaid Spot GPU pool.
-- **Zero-Zombie Hardware Safety:** Every Spot VM is launched with GCP Compute Engine hypervisor `scheduling.maxRunDuration` + `instanceTerminationAction: DELETE` + an internal shell TTL watchdog, guaranteeing automatic VM and scratch NVMe deletion even on container hangs.
+- **Zero-Zombie Hardware Safety:** Every Spot VM is launched with GCP Compute Engine hypervisor `scheduling.maxRunDuration` + `instanceTerminationAction: DELETE` + an internal shell TTL watchdog, so a hung VM is deleted at its TTL. FrameGate also deletes the VM as soon as the runner reports (a guest shutdown alone would only stop it and keep its disk), and blocks any run that has no result after its TTL.
 - **FinOps Cost Caps & Kill-Switch:** Workspace cycle budget progress bar, hard cap blocker (`100%`), per-run cost ceiling (`$0.35`), spend breakdown by **Jira Project**, pre-flight cost estimate pill (`est. ~$0.011`), and a live fleet table with **`Force Terminate`**.
 
 ### 3. Secure Developer Repo Setup (`.framegate.yml` + Zero-Config Auto-Discovery)
