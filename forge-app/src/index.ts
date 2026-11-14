@@ -14,6 +14,7 @@ import {
   mintGcpAccessToken,
 } from './gcp/computeClient';
 import { checkGpuQuota } from './gcp/quotaCheck';
+import { deleteRunVmBestEffort } from './gcp/vmCleanup';
 import { blockStaleRun, staleRunReason } from './runs/staleRuns';
 import {
   createPlaytestBugInJira,
@@ -177,6 +178,9 @@ async function reapStaleRuns(
     const blocked = blockStaleRun(run, reason);
     console.warn(`[FrameGate] Blocking stale run ${run.runId} on ${run.issueKey}: ${reason}`);
     await saveIssueRun(run.issueKey, blocked);
+    if (run.mode === 'gcp') {
+      await deleteRunVmBestEffort(run.vmInstanceName);
+    }
     result.push(blocked);
   }
   return result;

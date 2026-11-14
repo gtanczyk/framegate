@@ -1,5 +1,6 @@
 import { resolveIssuePerformanceSla } from '../confluence/slaParser';
 import { verifyCallbackSignature } from '../gcp/computeClient';
+import { deleteRunVmBestEffort } from '../gcp/vmCleanup';
 import { postBenchmarkCommentToJira, uploadArtifactsToJiraIssue } from '../jira/jiraHelpers';
 import { evaluateRunAgainstSla } from '../gate/slaEvaluator';
 import { resolveEffectiveSla } from '../policy/framegatePolicy';
@@ -258,6 +259,8 @@ export async function handleGpuTelemetryWebtrigger(
   };
 
   await saveIssueRun(normalizedKey, completedRun);
+  // The runner has delivered; remove the VM and its disk instead of leaving it stopped.
+  await deleteRunVmBestEffort(completedRun.vmInstanceName);
   await addSprintSpendUsd(costUsd, normalizedKey);
   await postBenchmarkCommentToJira(normalizedKey, completedRun);
 
