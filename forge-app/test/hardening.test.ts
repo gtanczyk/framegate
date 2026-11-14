@@ -78,7 +78,7 @@ describe('FrameGate stale run reaper', () => {
     summary: '',
     vmInstanceName: 'fg-ag10-y-4e47',
     createdAt: '2026-11-14T18:41:00Z',
-  } as GpuBenchmarkRun;
+  } as unknown as GpuBenchmarkRun;
   const config = { defaultTtlMinutes: 6 };
   const start = Date.parse(base.createdAt);
 
