@@ -112,6 +112,24 @@ const GPU_BENCH_HANG_SEC = 300;
 /** Seconds before the hard TTL the runner must have finished, so its callback still gets out. */
 export const RUNNER_DEADLINE_MARGIN_SEC = 120;
 
+/** Seconds before the hard TTL the host watchdog reports a run the runner never finished. */
+export const HOST_WATCHDOG_MARGIN_SEC = 75;
+
+/**
+ * GCE runs this on Spot preemption and on the TTL power-off. If the run never reported,
+ * it posts why (preempted or stopped) with the host stage and log tail.
+ */
+export const SHUTDOWN_SCRIPT = `#!/bin/bash
+[ -f /run/framegate-done ] || [ ! -f /run/framegate-report.sh ] && exit 0
+source /run/framegate-report.sh
+preempted=$(curl -s -m 5 -H 'Metadata-Flavor: Google' http://metadata.google.internal/computeMetadata/v1/instance/preempted || true)
+if [ "$preempted" = "TRUE" ]; then
+  report_stalled "Spot VM was preempted by GCP before the run finished"
+else
+  report_stalled "VM shut down (TTL) before the run finished"
+fi
+`;
+
 /** Per-Godot-invocation timeout that leaves room for the callback before the hard TTL. */
 export function benchTimeoutSec(ttlMinutes: number, cpuTier: boolean): number {
   const budget = ttlMinutes * 60 - (cpuTier ? HOST_OVERHEAD_SEC.cpu : HOST_OVERHEAD_SEC.gpu);
@@ -230,8 +248,13 @@ ${exports}
 export FRAMEGATE_DEADLINE_EPOCH=$(( $(date +%s) + ${ttlMinutes} * 60 - ${RUNNER_DEADLINE_MARGIN_SEC} ))
 RUNNER_IMAGE=${shellQuote(config.runnerImage)}
 
+# Host log: the watchdog and the shutdown script quote its tail when the runner never reports.
+exec > >(tee -a /var/log/framegate-host.log) 2>&1
+
 report_failure() {
   # The runner posts its own errors; this covers failures before it could start.
+  [ -f /run/framegate-done ] && return 0
+  touch /run/framegate-done
   local body sig
   body=$(printf '{"runId":"%s","issueKey":"%s","error":"%s","vmTerminated":true}' "$RUN_ID" "$ISSUE_KEY" "$1")
   sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$CALLBACK_SECRET" | awk '{print $NF}')
@@ -239,7 +262,33 @@ report_failure() {
     -H "X-Framegate-Signature: $sig" --data-binary "$body" || true
 }
 
+stage() { echo "$1" > /run/framegate-stage; echo "[framegate] stage: $1"; }
+
+# One line of recent log, safe inside the JSON string report_failure builds.
+log_tail() {
+  { tail -n 12 /var/log/framegate-host.log 2>/dev/null
+    docker logs --tail 12 framegate-runner 2>&1 || true; } \\
+    | tr -d '"\\\\' | tr '\\n\\r\\t' '   ' | tr -cd '[:print:]' | tail -c 900
+}
+
+report_stalled() {
+  report_failure "$1 (stage: $(cat /run/framegate-stage 2>/dev/null || echo unknown)). Last log: $(log_tail)"
+}
+
+# Everything the shutdown script needs to report a run that never delivered (Spot preemption, TTL).
+(umask 077; declare -p RUN_ID ISSUE_KEY CALLBACK_URL CALLBACK_SECRET; declare -f report_failure log_tail report_stalled) > /run/framegate-report.sh 2>/dev/null
+
+# Watchdog: shortly before the hard TTL, report whatever stage the host is stuck in.
+( sleep $(( ${ttlMinutes} * 60 - ${HOST_WATCHDOG_MARGIN_SEC} ))
+  if [ ! -f /run/framegate-done ]; then
+    report_stalled "No result ${HOST_WATCHDOG_MARGIN_SEC}s before the ${ttlMinutes} min VM TTL"
+    docker kill framegate-runner >/dev/null 2>&1 || true
+  fi ) &
+stage boot
+
+stage host-setup
 ${cpuTier ? CPU_HOST_SETUP : GPU_HOST_SETUP}
+stage image-pull
 pulled=0
 for i in 1 2 3; do
   if pull_log=$(docker pull "$RUNNER_IMAGE" 2>&1); then pulled=1; break; fi
@@ -254,12 +303,14 @@ fi
 
 # GPU tier: the runner starts its own Xorg on the NVIDIA driver (Vulkan cannot present to Xvfb),
 # which needs the host's /dev (nvidia*, tty). The VM is single-use and deleted after the run.
-docker run --rm ${cpuTier ? '' : '--gpus all --privileged '}${dockerEnv} -e FRAMEGATE_DEADLINE_EPOCH "$RUNNER_IMAGE"
+stage runner
+docker run --rm --name framegate-runner ${cpuTier ? '' : '--gpus all --privileged '}${dockerEnv} -e FRAMEGATE_DEADLINE_EPOCH "$RUNNER_IMAGE"
 rc=$?
 # The runner exits 0 once its callback (success or failure) was delivered.
 if [ "$rc" -ne 0 ]; then
-  report_failure "Runner container exited with code $rc before delivering results."
+  report_stalled "Runner container exited with code $rc before delivering results"
 fi
+touch /run/framegate-done
 
 shutdown -h now
 `;
@@ -319,6 +370,7 @@ export function buildSpotGpuInstancePayload(params: {
       items: [
         ...(cpuTier ? [] : [{ key: 'install-nvidia-driver', value: 'True' }]),
         { key: 'startup-script', value: startupScript },
+        { key: 'shutdown-script', value: SHUTDOWN_SCRIPT },
       ],
     },
     labels: {

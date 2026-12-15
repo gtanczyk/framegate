@@ -172,6 +172,30 @@ describe('FrameGate CPU tier (software Vulkan)', () => {
 });
 
 describe('FrameGate runner time budget', () => {
+  it('reports a stalled run from the host watchdog and on Spot preemption', () => {
+    const payload = buildSpotGpuInstancePayload({
+      config: { ...DEFAULT_GPU_CONFIG, defaultTtlMinutes: 25 },
+      instanceName: 'fg-x',
+      runId: 'r',
+      issueKey: 'AG-10',
+      buildId: 'main',
+      sceneName: 's',
+      callbackUrl: 'https://x',
+      callbackSecret: 'sec',
+      projectRepoToken: 'tok',
+    });
+    const items = (payload.metadata as { items: Array<{ key: string; value: string }> }).items;
+    const startup = items.find((i) => i.key === 'startup-script')?.value || '';
+    const shutdown = items.find((i) => i.key === 'shutdown-script')?.value || '';
+    assert.match(startup, /sleep \$\(\( 25 \* 60 - 75 \)\)/);
+    assert.match(startup, /stage image-pull/);
+    assert.match(startup, /--name framegate-runner/);
+    // The report file for the shutdown script carries only what the callback needs.
+    assert.match(startup, /declare -p RUN_ID ISSUE_KEY CALLBACK_URL CALLBACK_SECRET;/);
+    assert.match(shutdown, /instance\/preempted/);
+    assert.match(shutdown, /Spot VM was preempted/);
+  });
+
   it('keeps the Godot timeout inside the VM TTL', () => {
     assert.equal(benchTimeoutSec(15, true), 600);
     assert.equal(benchTimeoutSec(10, false), 300);
