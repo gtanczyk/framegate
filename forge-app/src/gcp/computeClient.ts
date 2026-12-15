@@ -565,7 +565,25 @@ export async function fetchGcpSerialTail(params: {
     throw new Error(`Could not read the VM serial console (${res.status}): ${(await res.text()).slice(0, 300)}`);
   }
   const body = (await res.json()) as { contents?: string };
-  return cleanSerialText(body.contents || '').slice(-(params.maxChars ?? 4000));
+  return serialDigest(cleanSerialText(body.contents || ''), params.maxChars ?? 6000);
+}
+
+const SERIAL_KEY_LINE =
+  /startup-script|shutdown-script|metadata_script_runner|framegate|docker|nvidia|NVRM|Xid|panic|Out of memory|oom-kill|error|fail/i;
+
+/**
+ * Keeps what explains a run from a whole boot log: every startup-script / driver / docker /
+ * error line, then the most recent lines, within `maxChars`.
+ */
+export function serialDigest(text: string, maxChars: number): string {
+  const lines = text.split('\n').filter((l) => l.trim());
+  const tail = lines.slice(-25);
+  const key = lines.slice(0, -25).filter((l) => SERIAL_KEY_LINE.test(l)).map((l) => l.slice(0, 400));
+  let keyText = key.join('\n');
+  const tailText = tail.join('\n');
+  const budget = Math.max(0, maxChars - tailText.length - 40);
+  if (keyText.length > budget) keyText = keyText.slice(-budget);
+  return keyText ? `${keyText}\n--- latest ---\n${tailText}` : tailText.slice(-maxChars);
 }
 
 /** Strips ANSI escapes and control characters from serial console text. */

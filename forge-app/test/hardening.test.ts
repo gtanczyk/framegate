@@ -297,3 +297,15 @@ describe('FrameGate VM serial console', () => {
     assert.equal(serialExcerpt('a\nb\nc'), 'a | b | c');
   });
 });
+
+describe('FrameGate serial digest', () => {
+  it('keeps startup-script lines from early boot plus the latest lines', async () => {
+    const { serialDigest } = await import('../src/gcp/computeClient');
+    const early = ['boot a', 'google_metadata_script_runner: startup-script: [framegate] stage: image-pull', 'boot b'];
+    const late = Array.from({ length: 30 }, (_, i) => `late ${i}`);
+    const out = serialDigest([...early, ...late].join('\n'), 6000);
+    assert.match(out, /stage: image-pull/);
+    assert.doesNotMatch(out, /boot a/);
+    assert.match(out, /late 29$/);
+  });
+});
