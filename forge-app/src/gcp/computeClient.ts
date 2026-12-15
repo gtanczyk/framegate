@@ -239,7 +239,9 @@ if [ "$pulled" -ne 1 ]; then
   shutdown -h now; exit 1
 fi
 
-docker run --rm ${cpuTier ? '' : '--gpus all '}${dockerEnv} "$RUNNER_IMAGE"
+# GPU tier: the runner starts its own Xorg on the NVIDIA driver (Vulkan cannot present to Xvfb),
+# which needs the host's /dev (nvidia*, tty). The VM is single-use and deleted after the run.
+docker run --rm ${cpuTier ? '' : '--gpus all --privileged '}${dockerEnv} "$RUNNER_IMAGE"
 rc=$?
 # The runner exits 0 once its callback (success or failure) was delivered.
 if [ "$rc" -ne 0 ]; then

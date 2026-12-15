@@ -288,26 +288,219 @@ class GpuSampler(threading.Thread):
 # --------------------------------------------------------------------------- Godot execution
 
 
-def _display_prefix(resolution: str) -> list:
-    """Godot needs a windowing surface for Vulkan; provide a virtual X server when there is none."""
+NVIDIA_X_MODULE_DIRS = (
+    "/usr/lib/xorg/modules/drivers",
+    "/usr/lib/x86_64-linux-gnu/nvidia/xorg",
+    "/usr/lib64/xorg/modules/drivers",
+    "/usr/lib/nvidia/xorg",
+)
+NVIDIA_DRIVER_URLS = (
+    "https://us.download.nvidia.com/tesla/{v}/NVIDIA-Linux-x86_64-{v}.run",
+    "https://us.download.nvidia.com/XFree86/Linux-x86_64/{v}/NVIDIA-Linux-x86_64-{v}.run",
+)
+XORG_DISPLAY = ":99"
+XORG_LOG = WORK_DIR / "Xorg.99.log"
+_DISPLAY_STATE: dict = {}
+
+
+def nvidia_bus_id_to_xorg(pci_bus_id: str) -> str:
+    """'00000000:00:03.0' (nvidia-smi, hex) -> 'PCI:0@0:3:0' (Xorg BusID, decimal)."""
+    m = re.fullmatch(r"\s*([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9a-fA-F]+)\.([0-7])\s*", pci_bus_id)
+    if not m:
+        raise RunnerError(f"Cannot parse GPU PCI bus id '{pci_bus_id}'.")
+    domain, bus, dev, fn = (int(x, 16) for x in m.groups())
+    return f"PCI:{bus}@{domain}:{dev}:{fn}"
+
+
+def xorg_nvidia_config(bus_id: str, resolution: str, module_paths: list) -> str:
+    """Headless Xorg config on the NVIDIA driver: no monitor, one virtual screen."""
+    width, height = resolution.lower().split("x")
+    return f"""Section "Files"
+    ModulePath "{','.join(module_paths)}"
+EndSection
+Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+    Option "AutoAddGPU" "false"
+    Option "DontVTSwitch" "true"
+EndSection
+Section "ServerLayout"
+    Identifier "Layout0"
+    Screen 0 "Screen0"
+EndSection
+Section "Device"
+    Identifier "Device0"
+    Driver "nvidia"
+    BusID "{bus_id}"
+    Option "AllowEmptyInitialConfiguration" "true"
+    Option "HardDPMS" "false"
+EndSection
+Section "Screen"
+    Identifier "Screen0"
+    Device "Device0"
+    DefaultDepth 24
+    Option "AllowEmptyInitialConfiguration" "true"
+    Option "UseDisplayDevice" "None"
+    SubSection "Display"
+        Depth 24
+        Virtual {int(width)} {int(height)}
+    EndSubSection
+EndSection
+"""
+
+
+def _find_nvidia_x_modules(driver_version: str) -> pathlib.Path:
+    """
+    Directory holding nvidia_drv.so (+ libglxserver_nvidia.so) for the host driver version.
+    nvidia-container-toolkit mounts them with the 'display' capability when the host has them;
+    otherwise they are extracted from the matching NVIDIA installer (same version as the kernel module).
+    """
+    for d in NVIDIA_X_MODULE_DIRS:
+        if (pathlib.Path(d) / "nvidia_drv.so").is_file():
+            CONSOLE.log(f"Xorg: using NVIDIA X driver mounted from the host ({d}).")
+            return pathlib.Path(d).parent if pathlib.Path(d).name == "drivers" else pathlib.Path(d)
+    target = WORK_DIR / "nvidia-x" / "modules"
+    if (target / "drivers" / "nvidia_drv.so").is_file():
+        return target
+    installer = WORK_DIR / f"NVIDIA-Linux-x86_64-{driver_version}.run"
+    errors = []
+    for template in NVIDIA_DRIVER_URLS:
+        url = template.format(v=driver_version)
+        proc = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", str(installer), url],
+                              capture_output=True, text=True, timeout=300)
+        if proc.returncode == 0:
+            CONSOLE.log(f"Xorg: downloaded NVIDIA {driver_version} installer for its X driver ({url}).")
+            break
+        errors.append(f"{url}: {proc.stderr.strip()[:120]}")
+    else:
+        raise RunnerError("NVIDIA X driver not mounted and installer download failed: " + " | ".join(errors))
+    extract = WORK_DIR / "nvidia-installer"
+    shutil.rmtree(extract, ignore_errors=True)
+    proc = subprocess.run(["sh", str(installer), "--extract-only", "--target", str(extract)],
+                          capture_output=True, text=True, timeout=300)
+    installer.unlink(missing_ok=True)
+    drv = extract / "nvidia_drv.so"
+    if proc.returncode != 0 or not drv.is_file():
+        raise RunnerError(f"Could not extract nvidia_drv.so from the NVIDIA installer: {proc.stderr.strip()[:200]}")
+    (target / "drivers").mkdir(parents=True, exist_ok=True)
+    (target / "extensions").mkdir(parents=True, exist_ok=True)
+    shutil.copy(drv, target / "drivers" / "nvidia_drv.so")
+    glx = extract / f"libglxserver_nvidia.so.{driver_version}"
+    if glx.is_file():
+        shutil.copy(glx, target / "extensions" / "libglxserver_nvidia.so")
+    shutil.rmtree(extract, ignore_errors=True)
+    return target
+
+
+def _xorg_log_tail(lines: int = 12) -> str:
+    try:
+        text = XORG_LOG.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "(no Xorg log)"
+    errors = [ln for ln in text if "(EE)" in ln]
+    return " | ".join((errors or text)[-lines:])[:700]
+
+
+def start_nvidia_xorg(resolution: str) -> str:
+    """
+    Starts a headless Xorg server on the NVIDIA driver and returns its DISPLAY.
+    The NVIDIA Vulkan driver cannot present to Xvfb (Godot hangs creating its swapchain),
+    so a real NVIDIA GPU needs a real X server.
+    """
+    if _DISPLAY_STATE.get("display"):
+        return _DISPLAY_STATE["display"]
+    xorg = shutil.which("Xorg")
+    if not xorg:
+        raise RunnerError("NVIDIA GPU present but Xorg is not installed in the runner image.")
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=pci.bus_id,driver_version", "--format=csv,noheader"],
+            text=True, timeout=10, stderr=subprocess.DEVNULL,
+        ).strip().splitlines()[0]
+    except Exception as exc:  # noqa: BLE001
+        raise RunnerError(f"nvidia-smi could not report the GPU bus id: {exc}") from exc
+    pci, driver = [p.strip() for p in out.split(",")[:2]]
+    modules = _find_nvidia_x_modules(driver)
+    WORK_DIR.mkdir(parents=True, exist_ok=True)
+    conf = WORK_DIR / "xorg-nvidia.conf"
+    conf.write_text(
+        xorg_nvidia_config(nvidia_bus_id_to_xorg(pci), resolution, [str(modules), "/usr/lib/xorg/modules"]),
+        encoding="utf-8",
+    )
+    proc = subprocess.Popen(
+        [xorg, XORG_DISPLAY, "-config", str(conf), "-noreset", "-nolisten", "tcp",
+         "-novtswitch", "-sharevts", "-logfile", str(XORG_LOG), "+extension", "GLX"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    socket = pathlib.Path("/tmp/.X11-unix") / f"X{XORG_DISPLAY.lstrip(':')}"
+    for _ in range(60):
+        if proc.poll() is not None:
+            raise RunnerError(f"Xorg on the NVIDIA driver exited ({proc.returncode}): {_xorg_log_tail()}")
+        if socket.exists():
+            break
+        time.sleep(0.5)
+    else:
+        proc.kill()
+        raise RunnerError(f"Xorg on the NVIDIA driver did not start within 30s: {_xorg_log_tail()}")
+    _DISPLAY_STATE.update({"display": XORG_DISPLAY, "proc": proc})
+    CONSOLE.log(f"Xorg {XORG_DISPLAY} started on NVIDIA driver {driver} (GPU {pci}).")
+    vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=30,
+                        env={**os.environ, "DISPLAY": XORG_DISPLAY}, errors="replace")
+    names = re.findall(r"deviceName\s*=\s*(.+)", vk.stdout)
+    CONSOLE.log(f"Vulkan devices on {XORG_DISPLAY}: {', '.join(n.strip() for n in names) or 'none'}")
+    return XORG_DISPLAY
+
+
+def _display_setup(resolution: str) -> tuple:
+    """Returns (command prefix, extra env) giving Godot a windowing surface for Vulkan."""
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-        return []
+        return [], {}
+    if query_nvidia_smi():
+        return [], {"DISPLAY": start_nvidia_xorg(resolution)}
+    # No NVIDIA GPU (CPU tier): Mesa lavapipe presents fine to a virtual framebuffer.
     if not shutil.which("xvfb-run"):
         raise RunnerError("No DISPLAY and xvfb-run is not installed; cannot create a render surface.")
-    return ["xvfb-run", "-a", "-s", f"-screen 0 {resolution}x24 -nolisten tcp"]
+    return ["xvfb-run", "-a", "-s", f"-screen 0 {resolution}x24 -nolisten tcp"], {}
+
+
+def _as_text(value) -> str:
+    if value is None:
+        return ""
+    return value.decode("utf-8", "replace") if isinstance(value, bytes) else str(value)
 
 
 def _run_godot(args: list, resolution: str, log_path: pathlib.Path, timeout: int) -> subprocess.CompletedProcess:
-    cmd = [*_display_prefix(resolution), GODOT_BIN, *args]
+    prefix, extra_env = _display_setup(resolution)
+    cmd = [*prefix, GODOT_BIN, *args]
+    env = {**os.environ, **extra_env}
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace")
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace", env=env)
     except FileNotFoundError as exc:
         raise RunnerError(f"Godot binary '{GODOT_BIN}' not found in the runner image.") from exc
     except subprocess.TimeoutExpired as exc:
-        log_path.write_text((exc.stdout or "") if isinstance(exc.stdout, str) else "", encoding="utf-8")
+        log_path.write_text(
+            f"$ {' '.join(cmd)}\n# TIMEOUT after {timeout}s\n{_as_text(exc.stdout)}\n{_as_text(exc.stderr)}",
+            encoding="utf-8",
+        )
         raise RunnerError(f"Godot did not finish within {timeout}s (hung scene or GPU stall).") from exc
     log_path.write_text(f"$ {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}", encoding="utf-8")
     return proc
+
+
+def failure_log_artifacts(limit_bytes: int = 200_000) -> list:
+    """Engine / X server logs written before a failure, so a BLOCKED run still carries evidence."""
+    paths = sorted((WORK_DIR / "out").glob("**/*.log")) if (WORK_DIR / "out").is_dir() else []
+    if XORG_LOG.is_file():
+        paths.append(XORG_LOG)
+    arts = []
+    for path in paths[:6]:
+        data = path.read_bytes()[-limit_bytes:]
+        if not data.strip():
+            continue
+        rel = path.relative_to(WORK_DIR) if path.is_relative_to(WORK_DIR) else path.name
+        name = _safe(str(rel).replace("/", "-"))
+        arts.append(_artifact("logs", f"Failure log: {rel}", "Log captured before the run failed.",
+                              "text/plain", f"framegate-failure-{name}", data))
+    return arts
 
 
 def import_project(project: pathlib.Path, resolution: str, out_dir: pathlib.Path) -> None:
@@ -981,6 +1174,10 @@ def main() -> int:
             "avgFps": 0, "onePercentLowFps": 0, "peakVramGb": 0, "shaderErrors": 0,
             "fpsSeries": [], "artifacts": [],
         })
+        try:
+            payload["artifacts"] = failure_log_artifacts()
+        except Exception as log_exc:  # noqa: BLE001
+            CONSOLE.log(f"Could not collect failure logs: {log_exc}")
 
     duration = time.time() - start
     payload["durationSec"] = int(round(duration))

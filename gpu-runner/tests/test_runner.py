@@ -108,3 +108,51 @@ class SourceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DisplayTest(unittest.TestCase):
+    def test_bus_id_is_converted_from_hex_to_xorg_decimal(self):
+        self.assertEqual(runner.nvidia_bus_id_to_xorg("00000000:00:03.0"), "PCI:0@0:3:0")
+        self.assertEqual(runner.nvidia_bus_id_to_xorg("00000000:1A:0B.1"), "PCI:26@0:11:1")
+        with self.assertRaises(runner.RunnerError):
+            runner.nvidia_bus_id_to_xorg("garbage")
+
+    def test_xorg_config_is_headless_on_the_nvidia_driver(self):
+        conf = runner.xorg_nvidia_config("PCI:0@0:3:0", "1920x1080", ["/x/modules", "/usr/lib/xorg/modules"])
+        self.assertIn('Driver "nvidia"', conf)
+        self.assertIn('BusID "PCI:0@0:3:0"', conf)
+        self.assertIn('Option "UseDisplayDevice" "None"', conf)
+        self.assertIn("Virtual 1920 1080", conf)
+        self.assertIn('ModulePath "/x/modules,/usr/lib/xorg/modules"', conf)
+
+    def test_cpu_tier_keeps_xvfb(self):
+        saved = (runner.query_nvidia_smi, runner.os.environ.pop("DISPLAY", None))
+        runner.query_nvidia_smi = lambda: None
+        try:
+            if runner.shutil.which("xvfb-run"):
+                prefix, env = runner._display_setup("1280x720")
+                self.assertEqual(prefix[0], "xvfb-run")
+                self.assertEqual(env, {})
+        finally:
+            runner.query_nvidia_smi = saved[0]
+            if saved[1] is not None:
+                runner.os.environ["DISPLAY"] = saved[1]
+
+    def test_failure_logs_become_artifacts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            saved = (runner.WORK_DIR, runner.XORG_LOG)
+            runner.WORK_DIR = pathlib.Path(tmp)
+            runner.XORG_LOG = pathlib.Path(tmp) / "Xorg.99.log"
+            try:
+                cand = pathlib.Path(tmp) / "out" / "candidate"
+                cand.mkdir(parents=True)
+                (cand / "godot.log").write_text("$ godot4\n# TIMEOUT after 750s\nVulkan swapchain...", encoding="utf-8")
+                (cand / "import.log").write_text("", encoding="utf-8")
+                runner.XORG_LOG.write_text("(EE) no screens found", encoding="utf-8")
+                arts = runner.failure_log_artifacts()
+            finally:
+                runner.WORK_DIR, runner.XORG_LOG = saved
+        names = [a["filename"] for a in arts]
+        self.assertIn("framegate-failure-out-candidate-godot.log", names)
+        self.assertIn("framegate-failure-Xorg.99.log", names)
+        self.assertTrue(all(a["kind"] == "logs" and a["mimeType"] == "text/plain" for a in arts))

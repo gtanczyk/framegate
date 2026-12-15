@@ -23,6 +23,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unzip \
     xauth \
     xvfb \
+    xserver-xorg-core \
     libvulkan1 \
     mesa-vulkan-drivers \
     vulkan-tools \
