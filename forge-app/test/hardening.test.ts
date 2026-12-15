@@ -273,3 +273,12 @@ describe('FrameGate Spot stock-out zone fallback', () => {
     }
   });
 });
+
+describe('FrameGate runner diagnostic mode', () => {
+  it('only passes the known gpu-probe mode to the runner', async () => {
+    const { runnerDiagMode } = await import('../src/gcp/computeClient');
+    assert.equal(runnerDiagMode({ FRAMEGATE_RUNNER_DIAG: 'gpu-probe' }), 'gpu-probe');
+    assert.equal(runnerDiagMode({ FRAMEGATE_RUNNER_DIAG: 'off' }), '');
+    assert.equal(runnerDiagMode({}), '');
+  });
+});

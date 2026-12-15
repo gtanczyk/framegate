@@ -194,3 +194,20 @@ class DeadlineTest(unittest.TestCase):
         runner.os.environ["FRAMEGATE_DEADLINE_EPOCH"] = str(runner.time.time() + 30)
         with self.assertRaises(runner.RunnerError):
             runner.capped_timeout(750, "Godot")
+
+
+class GpuProbeTest(unittest.TestCase):
+    def test_probe_reports_blocked_with_log(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old = runner.WORK_DIR
+            runner.WORK_DIR = pathlib.Path(tmp)
+            try:
+                with self.assertRaises(runner.RunnerError) as ctx:
+                    runner.run_gpu_probe()
+                self.assertIn("Diagnostic GPU probe (no Xorg, no Godot)", str(ctx.exception))
+                log = pathlib.Path(tmp) / "out" / "gpu-probe.log"
+                self.assertIn("===== nvidia-smi", log.read_text())
+                arts = runner.failure_log_artifacts()
+                self.assertTrue(any("gpu-probe" in a.get("filename", "") for a in arts))
+            finally:
+                runner.WORK_DIR = old

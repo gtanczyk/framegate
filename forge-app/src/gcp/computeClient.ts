@@ -195,6 +195,12 @@ if ! command -v docker >/dev/null 2>&1; then
 fi
 `;
 
+/** Runner diagnostic mode set by the operator as a Forge variable; anything unknown means off. */
+export function runnerDiagMode(env: Record<string, string | undefined> = process.env): string {
+  const mode = (env.FRAMEGATE_RUNNER_DIAG || '').trim();
+  return mode === 'gpu-probe' ? mode : '';
+}
+
 export function buildRunnerStartupScript(params: {
   config: GpuConfig;
   runId: string;
@@ -229,6 +235,8 @@ export function buildRunnerStartupScript(params: {
     // Godot must give up (and report) before the hypervisor deletes the VM at its TTL.
     FRAMEGATE_BENCH_TIMEOUT_SEC: String(benchTimeoutSec(ttlMinutes, cpuTier)),
     NVIDIA_DRIVER_CAPABILITIES: 'all',
+    // Operator diagnostics (Forge variable FRAMEGATE_RUNNER_DIAG): 'gpu-probe' skips Xorg and Godot.
+    FRAMEGATE_DIAG: runnerDiagMode(),
   };
   const exports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shellQuote(v)}`)

@@ -13,6 +13,14 @@ on:
         required: false
         default: false
         type: boolean
+      runner_diag:
+        description: "Tryb diagnostyczny runnera GPU (off / gpu-probe: bez Xorg i Godota)"
+        required: false
+        default: "off"
+        type: choice
+        options:
+          - "off"
+          - "gpu-probe"
       bitbucket_workspace_url:
         description: "Opcjonalny adres workspace Bitbucket (np. https://bitbucket.org/twoj-workspace) do instalacji Merge Check & PR Card"
         required: false
@@ -75,6 +83,12 @@ jobs:
             git commit -m "chore(forge): persist registered FrameGate core app.id [skip ci]"
             git push origin HEAD:${{ github.ref_name }}
           fi
+
+      - name: Set runner diagnostic mode (Forge variable)
+        working-directory: forge-app
+        env:
+          RUNNER_DIAG: ${{ inputs.runner_diag || 'off' }}
+        run: forge variables set --environment development FRAMEGATE_RUNNER_DIAG "${RUNNER_DIAG}"
 
       - name: Deploy Core App to Forge (development)
         working-directory: forge-app

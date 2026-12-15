@@ -1125,6 +1125,47 @@ def execute_compute_workload(policy: dict, sources: dict) -> dict:
     }
 
 
+def _probe_step(log, title: str, cmd: list, timeout: int) -> str:
+    """Runs one diagnostic command, logs its output and returns the combined text."""
+    log.write(f"\n===== {title}: {' '.join(cmd)} =====\n")
+    log.flush()
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=capped_timeout(timeout, title))
+        text = f"{proc.stdout}{proc.stderr}\n(exit {proc.returncode})"
+    except subprocess.TimeoutExpired as exc:
+        text = f"{_as_text(exc.stdout)}{_as_text(exc.stderr)}\n(TIMEOUT after {timeout}s)"
+    except FileNotFoundError:
+        text = "(command not found)"
+    log.write(text + "\n")
+    log.flush()
+    CONSOLE.log(f"probe {title}: {text.strip().splitlines()[-1] if text.strip() else '(no output)'}")
+    return text
+
+
+def run_gpu_probe() -> dict:
+    """
+    FRAMEGATE_DIAG=gpu-probe: checks the GPU stack without Xorg and without Godot, to tell a hang
+    in the display/engine path apart from a broken driver or VM. Always reports BLOCKED with the log.
+    """
+    out = WORK_DIR / "out"
+    out.mkdir(parents=True, exist_ok=True)
+    log_path = out / "gpu-probe.log"
+    with log_path.open("w") as log:
+        smi = _probe_step(log, "nvidia-smi", ["nvidia-smi"], 30)
+        _probe_step(log, "vulkan ICDs", ["sh", "-c", "ls -l /etc/vulkan/icd.d /usr/share/vulkan/icd.d 2>&1"], 10)
+        vk = _probe_step(log, "vulkaninfo", ["vulkaninfo", "--summary"], 90)
+        _probe_step(log, "dmesg", ["sh", "-c", "dmesg 2>&1 | grep -iE 'nvrm|xid|nvidia' | tail -n 20"], 10)
+    devices = [ln.strip() for ln in vk.splitlines() if "deviceName" in ln]
+    gpu_ok = "(exit 0)" in smi
+    summary = (
+        f"Diagnostic GPU probe (no Xorg, no Godot) finished: nvidia-smi {'OK' if gpu_ok else 'FAILED'}; "
+        f"Vulkan devices: {', '.join(devices) or 'none'}"
+        + ("; vulkaninfo TIMED OUT" if "TIMEOUT" in vk else "")
+        + ". Probe log attached."
+    )
+    raise RunnerError(summary)
+
+
 def execute_plan(plan: dict, build_id: str, scene_name: str) -> dict:
     workload = plan.get("workloadKind") or "3d-scene-benchmark"
     requested = list(plan.get("requestedArtifacts") or ["screenshots", "fps-telemetry", "logs"])
@@ -1213,6 +1254,8 @@ def main() -> int:
     }
     exit_code = 0
     try:
+        if os.environ.get("FRAMEGATE_DIAG", "").strip() == "gpu-probe":
+            run_gpu_probe()
         payload.update(execute_plan(plan, build_id, scene_name))
     except Exception as exc:  # noqa: BLE001 - every failure must reach the gate
         exit_code = 1
