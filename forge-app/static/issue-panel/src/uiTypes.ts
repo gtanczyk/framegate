@@ -117,6 +117,7 @@ export interface GpuBenchmarkRun {
   computeResults?: Record<string, string | number>;
   videoEvents?: VideoTimelineEvent[];
   consoleLines?: string[];
+  serialTail?: string;
   visualDiffPct?: number;
   phase?: 'planning' | 'provisioning' | 'executing';
   error?: string;

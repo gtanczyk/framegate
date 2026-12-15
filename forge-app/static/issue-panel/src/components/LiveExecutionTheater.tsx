@@ -69,6 +69,9 @@ export function RunProgress({ run, gpuLabel, zone, ttlMinutes }: RunProgressProp
           run.summary,
           run.plan?.plannerSessionId ? `planner session: ${run.plan.plannerSessionId}` : '',
           run.vmInstanceName ? `instance: ${run.vmInstanceName}` : '',
+          run.serialTail
+            ? `--- VM serial console (last lines) ---\n${run.serialTail.trim().split('\n').slice(-25).join('\n')}`
+            : '',
         ]
           .filter(Boolean)
           .join('\n')}

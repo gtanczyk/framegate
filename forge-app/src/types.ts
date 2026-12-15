@@ -188,6 +188,9 @@ export interface GpuBenchmarkRun {
   vmInstanceName?: string;
   /** Zone the run's VM was created in (after any Spot stock-out fallback). */
   vmZone?: string;
+  /** Tail of the VM's serial console (port 1), refreshed while the run is RUNNING. */
+  serialTail?: string;
+  serialFetchedAt?: string;
   vmTerminated: boolean;
   webrtcStreamUrl?: string;
   createdAt: string;

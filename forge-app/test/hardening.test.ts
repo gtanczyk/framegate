@@ -282,3 +282,18 @@ describe('FrameGate runner diagnostic mode', () => {
     assert.equal(runnerDiagMode({}), '');
   });
 });
+
+describe('FrameGate VM serial console', () => {
+  it('cleans serial text and throttles refreshes per run', async () => {
+    const { cleanSerialText } = await import('../src/gcp/computeClient');
+    const { serialRefreshDue, serialExcerpt } = await import('../src/runs/serialLog');
+    assert.equal(cleanSerialText('\u001b[0;32m OK \u001b[0m boot\r\n'), ' OK  boot\n');
+    const base = { runId: 'r', issueKey: 'AG-10', mode: 'gcp', status: 'RUNNING', vmInstanceName: 'fg-x' } as never;
+    const now = Date.parse('2026-12-15T12:00:00Z');
+    assert.equal(serialRefreshDue(base, now), true);
+    assert.equal(serialRefreshDue({ ...(base as object), serialFetchedAt: '2026-12-15T11:59:30Z' } as never, now), false);
+    assert.equal(serialRefreshDue({ ...(base as object), serialFetchedAt: '2026-12-15T11:59:00Z' } as never, now), true);
+    assert.equal(serialRefreshDue({ ...(base as object), status: 'BLOCK' } as never, now), false);
+    assert.equal(serialExcerpt('a\nb\nc'), 'a | b | c');
+  });
+});

@@ -16,6 +16,7 @@ import {
 import { checkGpuQuota } from './gcp/quotaCheck';
 import { deleteRunVmBestEffort } from './gcp/vmCleanup';
 import { blockStaleRun, staleRunReason } from './runs/staleRuns';
+import { refreshSerialTail, serialExcerpt, serialRefreshDue } from './runs/serialLog';
 import {
   createPlaytestBugInJira,
   postBenchmarkCommentToJira,
@@ -169,17 +170,50 @@ async function reapStaleRuns(
   config: GpuConfig
 ): Promise<GpuBenchmarkRun[]> {
   const result: GpuBenchmarkRun[] = [];
+  let saSecret: string | undefined | null = null;
+  const serviceAccount = async () => {
+    if (saSecret === null) saSecret = (await getGcpServiceAccountSecret()) || undefined;
+    return saSecret;
+  };
   for (const run of runs) {
     const reason = staleRunReason(run, config);
     if (!reason) {
-      result.push(run);
+      if (serialRefreshDue(run)) {
+        const refreshed = await refreshSerialTail(run, config, await serviceAccount());
+        await saveIssueRun(run.issueKey, refreshed);
+        result.push(refreshed);
+      } else {
+        result.push(run);
+      }
       continue;
     }
-    const blocked = blockStaleRun(run, reason);
+    const excerpt = run.mode === 'gcp' ? serialExcerpt(run.serialTail) : '';
+    const blocked = blockStaleRun(run, excerpt ? `${reason} Last VM serial output: ${excerpt}` : reason);
     console.warn(`[FrameGate] Blocking stale run ${run.runId} on ${run.issueKey}: ${reason}`);
+    if (run.mode === 'gcp' && run.serialTail) {
+      try {
+        blocked.artifacts = await uploadArtifactsToJiraIssue(run.issueKey, [
+          {
+            kind: 'logs',
+            title: `VM serial console: ${run.vmInstanceName}`,
+            description: 'Serial port 1 tail read from GCP while the run was RUNNING.',
+            mimeType: 'text/plain',
+            filename: `framegate-serial-${run.vmInstanceName}.log`,
+            base64Data: Buffer.from(run.serialTail, 'utf8').toString('base64'),
+          },
+        ]);
+      } catch (err) {
+        console.warn(`[FrameGate] Could not attach the serial log: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
     await saveIssueRun(run.issueKey, blocked);
     if (run.mode === 'gcp') {
       await deleteRunVmBestEffort(run.vmInstanceName, run.vmZone);
+      try {
+        await postBenchmarkCommentToJira(run.issueKey, blocked);
+      } catch (err) {
+        console.warn(`[FrameGate] Could not comment the stale run: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
     result.push(blocked);
   }

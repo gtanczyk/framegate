@@ -540,3 +540,38 @@ export async function deleteGcpGpuInstance(params: {
     throw new Error(`Failed to terminate GCP Spot instance (${res.status}): ${errText}`);
   }
 }
+
+/**
+ * Last `maxChars` of the VM's serial console (port 1): boot, startup script and runner output.
+ * It is the only log that survives a hung guest, so the panel reads it while a run is RUNNING.
+ * Returns undefined once the VM is gone (404).
+ */
+export async function fetchGcpSerialTail(params: {
+  config: GpuConfig;
+  serviceAccountRaw: string;
+  instanceName: string;
+  zone?: string;
+  maxChars?: number;
+}): Promise<string | undefined> {
+  const token = await mintGcpAccessToken(params.serviceAccountRaw);
+  const url = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
+    params.config.gcpProjectId
+  )}/zones/${encodeURIComponent(params.zone || params.config.gcpZone)}/instances/${encodeURIComponent(
+    params.instanceName
+  )}/serialPort?port=1`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 404) return undefined;
+  if (!res.ok) {
+    throw new Error(`Could not read the VM serial console (${res.status}): ${(await res.text()).slice(0, 300)}`);
+  }
+  const body = (await res.json()) as { contents?: string };
+  return cleanSerialText(body.contents || '').slice(-(params.maxChars ?? 4000));
+}
+
+/** Strips ANSI escapes and control characters from serial console text. */
+export function cleanSerialText(text: string): string {
+  return text
+    .replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '')
+    .replace(/\r/g, '')
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '');
+}
