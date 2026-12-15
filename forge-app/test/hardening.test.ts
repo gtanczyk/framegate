@@ -331,3 +331,20 @@ describe('FrameGate startup launcher', () => {
     assert.match(STARTUP_LAUNCHER, /\/run\/framegate-launched/);
   });
 });
+
+describe('CommonJS bundle safety', () => {
+  it('no source file shadows the CommonJS `exports`/`module`/`require` bindings', async () => {
+    // Forge bundles to CommonJS, where `export const X` compiles to `exports.X`. A local named
+    // `exports` then makes every `${X}` in that scope render "undefined" (tsx tests do not see it).
+    const { readdirSync, readFileSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const walk = (dir: string): string[] =>
+      readdirSync(dir, { withFileTypes: true }).flatMap((e) =>
+        e.isDirectory() ? walk(join(dir, e.name)) : e.name.endsWith('.ts') ? [join(dir, e.name)] : [],
+      );
+    for (const file of walk(join(__dirname, '..', 'src'))) {
+      const src = readFileSync(file, 'utf8');
+      assert.doesNotMatch(src, /\b(const|let|var)\s+(exports|module|require)\b/, file);
+    }
+  });
+});

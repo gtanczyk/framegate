@@ -261,7 +261,7 @@ export function buildRunnerStartupScript(params: {
     // Operator diagnostics (Forge variable FRAMEGATE_RUNNER_DIAG): 'gpu-probe' skips Xorg and Godot.
     FRAMEGATE_DIAG: runnerDiagMode(),
   };
-  const exports = Object.entries(env)
+  const envExports = Object.entries(env)
     .map(([k, v]) => `export ${k}=${shellQuote(v)}`)
     .join('\n');
   const dockerEnv = Object.keys(env)
@@ -278,7 +278,7 @@ serial "startup script started (bash \${BASH_VERSION:-?}, uid $(id -u))"
 # Hard TTL safety timer: the VM powers off even if the container hangs.
 nohup bash -c "sleep $(( ${ttlMinutes} * 60 )) && shutdown -h now" >/dev/null 2>&1 &
 
-${exports}
+${envExports}
 # Absolute deadline (VM boot + TTL - margin): the runner caps every step by it and reports
 # a failure with its logs instead of being cut off by the TTL power-off.
 export FRAMEGATE_DEADLINE_EPOCH=$(( $(date +%s) + ${ttlMinutes} * 60 - ${RUNNER_DEADLINE_MARGIN_SEC} ))
