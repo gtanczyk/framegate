@@ -99,6 +99,9 @@ func _on_frame_post_draw() -> void:
 		_captures.append({"frame": _pending_capture, "path": path,
 			"width": img.get_width(), "height": img.get_height()})
 	_pending_capture = -1
+	# The GPU readback + PNG encode above takes hundreds of ms; restart the frame clock so it is
+	# not booked as a rendering hitch on the next frame (it dragged 1% low to ~4 FPS on an L4).
+	_last_us = Time.get_ticks_usec()
 
 
 func _finish() -> void:
