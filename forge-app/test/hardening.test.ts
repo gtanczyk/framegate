@@ -170,7 +170,8 @@ describe('FrameGate CPU tier (software Vulkan)', () => {
 describe('FrameGate runner time budget', () => {
   it('keeps the Godot timeout inside the VM TTL', () => {
     assert.equal(benchTimeoutSec(15, true), 600);
-    assert.equal(benchTimeoutSec(10, false), 450);
+    assert.equal(benchTimeoutSec(10, false), 300);
+    assert.equal(benchTimeoutSec(5, false), 150);
     assert.equal(benchTimeoutSec(2, true), 60);
   });
 
@@ -186,6 +187,8 @@ describe('FrameGate runner time budget', () => {
       plan: { workloadKind: '3d-scene-benchmark', benchmark: { resolution: '1920x1080', frames: 600 } },
     });
     assert.match(script, /FRAMEGATE_BENCH_TIMEOUT_SEC='600'/);
+    assert.match(script, /export FRAMEGATE_DEADLINE_EPOCH=\$\(\( \$\(date \+%s\) \+ 15 \* 60 - 120 \)\)/);
+    assert.match(script, /-e FRAMEGATE_DEADLINE_EPOCH "\$RUNNER_IMAGE"/);
     const b64 = /PLAN_JSON_B64='([^']*)'/.exec(script)?.[1] || '';
     const plan = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
     assert.equal(plan.benchmark.resolution, '640x360');

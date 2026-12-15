@@ -303,6 +303,31 @@ XORG_LOG = WORK_DIR / "Xorg.99.log"
 _DISPLAY_STATE: dict = {}
 
 
+REPORT_RESERVE_SEC = 45  # render diff, artifact encoding and the callback after the last Godot run
+
+
+def time_left() -> int | None:
+    """Seconds until FRAMEGATE_DEADLINE_EPOCH (set by the VM from its hard TTL), or None locally."""
+    deadline = os.environ.get("FRAMEGATE_DEADLINE_EPOCH", "").strip()
+    if not deadline:
+        return None
+    try:
+        return int(float(deadline) - time.time())
+    except ValueError:
+        return None
+
+
+def capped_timeout(wanted: int, what: str) -> int:
+    """Caps a step's timeout so the runner can still report before the VM's hard TTL."""
+    left = time_left()
+    if left is None:
+        return wanted
+    left -= REPORT_RESERVE_SEC
+    if left < 20:
+        raise RunnerError(f"No time left before the VM TTL to run {what}; raise Hard VM TTL (Minutes).")
+    return min(wanted, left)
+
+
 def nvidia_bus_id_to_xorg(pci_bus_id: str) -> str:
     """'00000000:00:03.0' (nvidia-smi, hex) -> 'PCI:0@0:3:0' (Xorg BusID, decimal)."""
     m = re.fullmatch(r"\s*([0-9a-fA-F]+):([0-9a-fA-F]+):([0-9a-fA-F]+)\.([0-7])\s*", pci_bus_id)
@@ -369,7 +394,7 @@ def _find_nvidia_x_modules(driver_version: str) -> pathlib.Path:
     for template in NVIDIA_DRIVER_URLS:
         url = template.format(v=driver_version)
         proc = subprocess.run(["curl", "-fsSL", "--retry", "2", "-o", str(installer), url],
-                              capture_output=True, text=True, timeout=300)
+                              capture_output=True, text=True, timeout=capped_timeout(300, "the NVIDIA installer download"))
         if proc.returncode == 0:
             CONSOLE.log(f"Xorg: downloaded NVIDIA {driver_version} installer for its X driver ({url}).")
             break
@@ -495,6 +520,8 @@ def _as_text(value) -> str:
 def _run_godot(args: list, resolution: str, log_path: pathlib.Path, timeout: int) -> subprocess.CompletedProcess:
     prefix, extra_env = _display_setup(resolution)
     cmd = [*prefix, GODOT_BIN, *args]
+    requested = timeout
+    timeout = capped_timeout(timeout, f"Godot ({log_path.parent.name}/{log_path.name})")
     env = {**os.environ, **extra_env}
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, errors="replace", env=env)
@@ -505,7 +532,8 @@ def _run_godot(args: list, resolution: str, log_path: pathlib.Path, timeout: int
             f"$ {' '.join(cmd)}\n# TIMEOUT after {timeout}s\n{_as_text(exc.stdout)}\n{_as_text(exc.stderr)}",
             encoding="utf-8",
         )
-        raise RunnerError(f"Godot did not finish within {timeout}s (hung scene or GPU stall).") from exc
+        cut = "" if timeout == requested else " (capped by the VM TTL)"
+        raise RunnerError(f"Godot did not finish within {timeout}s{cut} (hung scene or GPU stall).") from exc
     log_path.write_text(f"$ {' '.join(cmd)}\n{proc.stdout}\n{proc.stderr}", encoding="utf-8")
     return proc
 

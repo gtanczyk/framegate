@@ -175,3 +175,22 @@ class NvidiaLibsTest(unittest.TestCase):
                 runner.subprocess.run = saved
             self.assertEqual(installed, ["libnvidia-tls.so.580.1"])
             self.assertEqual((lib_dir / "libnvidia-glcore.so.580.1").read_text(encoding="utf-8"), "host")
+
+
+class DeadlineTest(unittest.TestCase):
+    def tearDown(self):
+        runner.os.environ.pop("FRAMEGATE_DEADLINE_EPOCH", None)
+
+    def test_without_deadline_the_requested_timeout_is_kept(self):
+        runner.os.environ.pop("FRAMEGATE_DEADLINE_EPOCH", None)
+        self.assertEqual(runner.capped_timeout(750, "x"), 750)
+
+    def test_timeout_is_capped_to_leave_room_for_the_report(self):
+        runner.os.environ["FRAMEGATE_DEADLINE_EPOCH"] = str(runner.time.time() + 300)
+        t = runner.capped_timeout(750, "x")
+        self.assertTrue(250 <= t <= 300 - runner.REPORT_RESERVE_SEC, t)
+
+    def test_no_time_left_fails_fast_with_a_reportable_error(self):
+        runner.os.environ["FRAMEGATE_DEADLINE_EPOCH"] = str(runner.time.time() + 30)
+        with self.assertRaises(runner.RunnerError):
+            runner.capped_timeout(750, "Godot")

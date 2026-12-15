@@ -103,10 +103,20 @@ const DEFAULT_VM_SOURCE_IMAGE =
 /** Seconds of VM life reserved for boot, Docker setup, image pull and the callback. */
 const HOST_OVERHEAD_SEC = { gpu: 150, cpu: 300 };
 
+/**
+ * A healthy GPU renders the default 720-frame benchmark in well under a minute, so a single
+ * Godot invocation that runs longer than this is treated as hung instead of eating the TTL.
+ */
+const GPU_BENCH_HANG_SEC = 300;
+
+/** Seconds before the hard TTL the runner must have finished, so its callback still gets out. */
+export const RUNNER_DEADLINE_MARGIN_SEC = 120;
+
 /** Per-Godot-invocation timeout that leaves room for the callback before the hard TTL. */
 export function benchTimeoutSec(ttlMinutes: number, cpuTier: boolean): number {
   const budget = ttlMinutes * 60 - (cpuTier ? HOST_OVERHEAD_SEC.cpu : HOST_OVERHEAD_SEC.gpu);
-  return Math.max(60, Math.floor(budget));
+  const capped = cpuTier ? budget : Math.min(budget, GPU_BENCH_HANG_SEC);
+  return Math.max(60, Math.floor(capped));
 }
 
 /**
@@ -215,6 +225,9 @@ set -uo pipefail
 nohup bash -c "sleep $(( ${ttlMinutes} * 60 )) && shutdown -h now" >/dev/null 2>&1 &
 
 ${exports}
+# Absolute deadline (VM boot + TTL - margin): the runner caps every step by it and reports
+# a failure with its logs instead of being cut off by the TTL power-off.
+export FRAMEGATE_DEADLINE_EPOCH=$(( $(date +%s) + ${ttlMinutes} * 60 - ${RUNNER_DEADLINE_MARGIN_SEC} ))
 RUNNER_IMAGE=${shellQuote(config.runnerImage)}
 
 report_failure() {
@@ -241,7 +254,7 @@ fi
 
 # GPU tier: the runner starts its own Xorg on the NVIDIA driver (Vulkan cannot present to Xvfb),
 # which needs the host's /dev (nvidia*, tty). The VM is single-use and deleted after the run.
-docker run --rm ${cpuTier ? '' : '--gpus all --privileged '}${dockerEnv} "$RUNNER_IMAGE"
+docker run --rm ${cpuTier ? '' : '--gpus all --privileged '}${dockerEnv} -e FRAMEGATE_DEADLINE_EPOCH "$RUNNER_IMAGE"
 rc=$?
 # The runner exits 0 once its callback (success or failure) was delivered.
 if [ "$rc" -ne 0 ]; then
