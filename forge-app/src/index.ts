@@ -179,7 +179,7 @@ async function reapStaleRuns(
     console.warn(`[FrameGate] Blocking stale run ${run.runId} on ${run.issueKey}: ${reason}`);
     await saveIssueRun(run.issueKey, blocked);
     if (run.mode === 'gcp') {
-      await deleteRunVmBestEffort(run.vmInstanceName);
+      await deleteRunVmBestEffort(run.vmInstanceName, run.vmZone);
     }
     result.push(blocked);
   }
@@ -253,7 +253,7 @@ export async function planAndDispatchFn(event: AsyncEvent<QueuedRun>) {
         webTrigger.getUrl('gpu-telemetry-callback'),
         getOrCreateCallbackSecret(),
       ]);
-      const { instanceName } = await dispatchGcpSpotGpuRun({
+      const { instanceName, zone, triedZones } = await dispatchGcpSpotGpuRun({
         config,
         serviceAccountRaw: saSecret,
         runId,
@@ -271,8 +271,10 @@ export async function planAndDispatchFn(event: AsyncEvent<QueuedRun>) {
         plan,
         phase: 'executing',
         estimatedCostUsd: plan.estimatedCostUsd ?? 0,
-        summary: `Provisioned ephemeral Spot instance ${instanceName} (hard TTL ${plan.ttlSeconds ?? config.defaultTtlMinutes * 60}s). Source: ${config.projectRepoUrl ? `${config.projectRepoUrl} @ ${resolvedBuildId}` : 'bundled sample project (no project repository configured)'}. Collecting [${plan.requestedArtifacts.join(', ')}]...`,
+        gpuModel: `${isCpuTier(config) ? 'CPU · software Vulkan' : config.gpuType.toUpperCase()} (${zone} · Spot, pending)`,
+        summary: `Provisioned ephemeral Spot instance ${instanceName} in ${zone}${triedZones.length > 1 ? ` (no Spot capacity in ${triedZones.slice(0, -1).join(', ')})` : ''} (hard TTL ${plan.ttlSeconds ?? config.defaultTtlMinutes * 60}s). Source: ${config.projectRepoUrl ? `${config.projectRepoUrl} @ ${resolvedBuildId}` : 'bundled sample project (no project repository configured)'}. Collecting [${plan.requestedArtifacts.join(', ')}]...`,
         vmInstanceName: instanceName,
+        vmZone: zone,
         vmTerminated: false,
       });
       return;
@@ -471,6 +473,7 @@ resolver.define('stopGpuInstance', async ({ payload }) => {
       config,
       serviceAccountRaw: saSecret,
       instanceName: target.vmInstanceName,
+      zone: target.vmZone,
     });
   }
 

@@ -253,6 +253,7 @@ export async function handleGpuTelemetryWebtrigger(
     fpsSeries: Array.isArray(payload.fpsSeries) ? payload.fpsSeries.map(Number).filter(Number.isFinite) : [],
     summary,
     vmInstanceName: payload.vmInstanceName || previous?.vmInstanceName,
+    vmZone: previous?.vmZone,
     vmTerminated: payload.vmTerminated ?? true,
     createdAt: previous?.createdAt || new Date().toISOString(),
     completedAt: new Date().toISOString(),
@@ -260,7 +261,7 @@ export async function handleGpuTelemetryWebtrigger(
 
   await saveIssueRun(normalizedKey, completedRun);
   // The runner has delivered; remove the VM and its disk instead of leaving it stopped.
-  await deleteRunVmBestEffort(completedRun.vmInstanceName);
+  await deleteRunVmBestEffort(completedRun.vmInstanceName, completedRun.vmZone);
   await addSprintSpendUsd(costUsd, normalizedKey);
   await postBenchmarkCommentToJira(normalizedKey, completedRun);
 

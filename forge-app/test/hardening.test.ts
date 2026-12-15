@@ -4,13 +4,17 @@ import {
   benchTimeoutSec,
   buildRunnerStartupScript,
   buildSpotGpuInstancePayload,
+  candidateZones,
   CPU_VM_SOURCE_IMAGE,
   describeOperationError,
+  dispatchGcpSpotGpuRun,
+  isZoneStockout,
   waitForZoneOperation,
 } from '../src/gcp/computeClient';
 import { evaluateGpuQuota } from '../src/gcp/quotaCheck';
 import { staleRunReason, CALLBACK_GRACE_SECONDS } from '../src/runs/staleRuns';
 import { DEFAULT_GPU_CONFIG } from '../src/storage/store';
+import { generateKeyPairSync } from 'node:crypto';
 import type { GpuBenchmarkRun } from '../src/types';
 
 const QUOTA_ERROR = {
@@ -193,5 +197,55 @@ describe('FrameGate runner time budget', () => {
     const plan = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
     assert.equal(plan.benchmark.resolution, '640x360');
     assert.equal(plan.benchmark.frames, 120);
+  });
+});
+
+
+describe('FrameGate Spot stock-out zone fallback', () => {
+  it('orders zones: configured, same region, then other regions', () => {
+    assert.deepEqual(candidateZones({ gcpZone: 'europe-west4-a', gpuType: 'nvidia-l4' }), [
+      'europe-west4-a', 'europe-west4-b', 'europe-west4-c', 'us-central1-a', 'us-central1-b', 'us-central1-c',
+    ]);
+    assert.deepEqual(candidateZones({ gcpZone: 'asia-east1-a', gpuType: 'cpu-software' }), ['asia-east1-a']);
+    assert.ok(isZoneStockout("GCP rejected the VM: ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS: The zone 'x' does not have enough resources available"));
+    assert.ok(!isZoneStockout("GCP rejected the VM: QUOTA_EXCEEDED: Quota 'GPUS_ALL_REGIONS' exceeded."));
+  });
+
+  it('moves to the next zone on a stock-out and reports the zone it used', async () => {
+    const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 1024 });
+    const sa = JSON.stringify({
+      client_email: 'fg@p.iam.gserviceaccount.com',
+      private_key: privateKey.export({ type: 'pkcs8', format: 'pem' }),
+      token_uri: 'https://oauth2.example/token',
+    });
+    const realFetch = globalThis.fetch;
+    const inserts: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      const u = String(url);
+      if (u.startsWith('https://oauth2.example')) return new Response(JSON.stringify({ access_token: 't' }));
+      inserts.push(u);
+      const stockout = u.includes('/zones/europe-west4-a/') || u.includes('/zones/europe-west4-b/');
+      const op = stockout
+        ? { name: 'op', status: 'DONE', error: { errors: [{ code: 'ZONE_RESOURCE_POOL_EXHAUSTED_WITH_DETAILS', message: 'does not have enough resources available' }] } }
+        : { name: 'op', status: 'DONE' };
+      return new Response(JSON.stringify(op));
+    }) as typeof fetch;
+    try {
+      const res = await dispatchGcpSpotGpuRun({
+        config: { ...DEFAULT_GPU_CONFIG, gcpProjectId: 'p', gcpZone: 'europe-west4-a', gpuType: 'nvidia-l4', machineType: 'g2-standard-4' },
+        serviceAccountRaw: sa,
+        runId: 'run-abc123',
+        issueKey: 'AG-10',
+        buildId: 'b',
+        sceneName: 's',
+        callbackUrl: 'https://cb',
+        callbackSecret: 'k',
+      });
+      assert.equal(res.zone, 'europe-west4-c');
+      assert.deepEqual(res.triedZones, ['europe-west4-a', 'europe-west4-b', 'europe-west4-c']);
+      assert.equal(inserts.length, 3);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
   });
 });

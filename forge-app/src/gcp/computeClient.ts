@@ -340,6 +340,27 @@ export function buildSpotGpuInstancePayload(params: {
   return baseBody;
 }
 
+/** Zones where the GPU tiers are offered; tried in order when the configured zone has no Spot capacity. */
+export const SPOT_GPU_FALLBACK_ZONES: Record<string, string[]> = {
+  'nvidia-l4': ['us-central1-a', 'us-central1-b', 'us-central1-c', 'europe-west4-a', 'europe-west4-b', 'europe-west4-c'],
+  'nvidia-tesla-t4': ['us-central1-a', 'us-central1-b', 'us-central1-c', 'europe-west4-a', 'europe-west4-b', 'europe-west4-c'],
+};
+
+/** Configured zone first, then the rest of its region, then the other known zones for the GPU type. */
+export function candidateZones(config: Pick<GpuConfig, 'gcpZone' | 'gpuType'>): string[] {
+  const primary = config.gcpZone.trim();
+  const region = primary.replace(/-[a-z]$/, '');
+  const known = SPOT_GPU_FALLBACK_ZONES[config.gpuType] || [];
+  const sameRegion = known.filter((z) => z.startsWith(`${region}-`));
+  const others = known.filter((z) => !z.startsWith(`${region}-`));
+  return [...new Set([primary, ...sameRegion, ...others])];
+}
+
+/** Spot capacity errors: the request was valid, the zone just has no free hardware right now. */
+export function isZoneStockout(message: string): boolean {
+  return /ZONE_RESOURCE_POOL_EXHAUSTED|STOCKOUT|does not have enough resources available/.test(message);
+}
+
 export async function dispatchGcpSpotGpuRun(params: {
   config: GpuConfig;
   serviceAccountRaw: string;
@@ -351,45 +372,43 @@ export async function dispatchGcpSpotGpuRun(params: {
   callbackSecret: string;
   plan?: unknown;
   projectRepoToken?: string;
-}): Promise<{ instanceName: string }> {
+}): Promise<{ instanceName: string; zone: string; triedZones: string[] }> {
   const token = await mintGcpAccessToken(params.serviceAccountRaw);
   const sanitizedKey = params.issueKey.toLowerCase().replace(/[^a-z0-9]/g, '');
   const instanceName = `fg-${sanitizedKey}-${params.runId.slice(-6)}`.slice(0, 60);
+  const zones = candidateZones(params.config);
+  const stockouts: string[] = [];
 
-  const body = buildSpotGpuInstancePayload({
-    ...params,
-    instanceName,
-  });
-
-  const url = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
-    params.config.gcpProjectId
-  )}/zones/${encodeURIComponent(params.config.gcpZone)}/instances`;
-
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(body),
-  });
-
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error(`GCP Compute Engine API returned ${res.status}: ${errText}`);
+  for (const zone of zones) {
+    const config = { ...params.config, gcpZone: zone };
+    const body = buildSpotGpuInstancePayload({ ...params, config, instanceName });
+    const url = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
+      config.gcpProjectId
+    )}/zones/${encodeURIComponent(zone)}/instances`;
+    try {
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      if (!res.ok) {
+        const errText = await res.text();
+        throw new Error(`GCP Compute Engine API returned ${res.status}: ${errText}`);
+      }
+      // instances.insert only accepts the request; quota, capacity and image errors arrive
+      // asynchronously on the zone operation. Wait for it so a rejected VM fails the run.
+      const operation = (await res.json().catch(() => ({}))) as ComputeOperation;
+      await waitForZoneOperation({ token, projectId: config.gcpProjectId, zone, operation });
+      return { instanceName, zone, triedZones: [...stockouts.map((s) => s.split(':')[0]), zone] };
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      if (!isZoneStockout(message)) throw err;
+      stockouts.push(`${zone}: no Spot capacity`);
+    }
   }
-
-  // instances.insert only accepts the request; quota, capacity and image errors arrive
-  // asynchronously on the zone operation. Wait for it so a rejected VM fails the run.
-  const operation = (await res.json().catch(() => ({}))) as ComputeOperation;
-  await waitForZoneOperation({
-    token,
-    projectId: params.config.gcpProjectId,
-    zone: params.config.gcpZone,
-    operation,
-  });
-
-  return { instanceName };
+  throw new Error(
+    `GCP rejected the VM: no Spot ${params.config.gpuType} capacity in any zone (${stockouts.join('; ')}).`
+  );
 }
 
 export interface ComputeOperation {
@@ -441,11 +460,13 @@ export async function deleteGcpGpuInstance(params: {
   config: GpuConfig;
   serviceAccountRaw: string;
   instanceName: string;
+  /** Zone the VM was actually created in (may differ from the configured one after a fallback). */
+  zone?: string;
 }): Promise<void> {
   const token = await mintGcpAccessToken(params.serviceAccountRaw);
   const url = `https://compute.googleapis.com/compute/v1/projects/${encodeURIComponent(
     params.config.gcpProjectId
-  )}/zones/${encodeURIComponent(params.config.gcpZone)}/instances/${encodeURIComponent(
+  )}/zones/${encodeURIComponent(params.zone || params.config.gcpZone)}/instances/${encodeURIComponent(
     params.instanceName
   )}`;
 

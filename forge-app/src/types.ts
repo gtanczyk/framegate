@@ -186,6 +186,8 @@ export interface GpuBenchmarkRun {
   fpsSeries: number[];
   summary: string;
   vmInstanceName?: string;
+  /** Zone the run's VM was created in (after any Spot stock-out fallback). */
+  vmZone?: string;
   vmTerminated: boolean;
   webrtcStreamUrl?: string;
   createdAt: string;
