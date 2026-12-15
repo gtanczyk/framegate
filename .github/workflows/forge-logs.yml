@@ -28,4 +28,7 @@ jobs:
         working-directory: forge-app
         env:
           SINCE: ${{ inputs.since || '2h' }}
-        run: forge logs --environment development --since "${SINCE}" --limit 1000 || forge logs -e development --since "${SINCE}"
+        run: |
+          forge logs --help | head -40
+          forge logs --non-interactive -e development --site tanczyk-26.atlassian.net --product jira \
+            --since "${SINCE}" --limit 1000 --verbose < /dev/null 2>&1 | tail -n 400
