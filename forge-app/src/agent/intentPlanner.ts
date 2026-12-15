@@ -343,14 +343,15 @@ export async function ensurePlannerAgent(
   client: Anthropic,
   deps: PlannerDeps,
   config?: Partial<GpuConfig>,
-  resolvedApiKey?: string
-): Promise<{ agentId: string; environmentId: string; model: string }> {
+  resolvedApiKey?: string,
+  opts: { discardCached?: boolean } = {}
+): Promise<{ agentId: string; environmentId: string; model: string; pinned: boolean }> {
   const env = deps.env ?? process.env;
   const model = (config?.plannerModel || env.FRAMEGATE_PLANNER_MODEL || DEFAULT_PLANNER_MODEL).trim();
   const pinnedAgent = (config?.plannerAgentId || env.FRAMEGATE_PLANNER_AGENT_ID)?.trim();
   const pinnedEnvironment = (config?.plannerEnvironmentId || env.FRAMEGATE_PLANNER_ENVIRONMENT_ID)?.trim();
   if (pinnedAgent && pinnedEnvironment) {
-    return { agentId: pinnedAgent, environmentId: pinnedEnvironment, model };
+    return { agentId: pinnedAgent, environmentId: pinnedEnvironment, model, pinned: true };
   }
 
   const keyTag = resolvedApiKey
@@ -362,9 +363,10 @@ export async function ensurePlannerAgent(
     .digest('hex')
     .slice(0, 12);
   const definitionHash = `${specHash}:${keyTag}`;
-  const cached = await deps.registry.get();
+  // discardCached: the cached ids were rejected by the API (archived / deleted), so provision anew.
+  const cached = opts.discardCached ? undefined : await deps.registry.get();
   if (cached && cached.definitionHash === definitionHash) {
-    return { agentId: cached.agentId, environmentId: cached.environmentId, model };
+    return { agentId: cached.agentId, environmentId: cached.environmentId, model, pinned: false };
   }
 
   const environmentId =
@@ -373,7 +375,19 @@ export async function ensurePlannerAgent(
     (await client.beta.environments.create(PLANNER_ENVIRONMENT_DEFINITION)).id;
   const agentId = pinnedAgent || (await client.beta.agents.create(definition)).id;
   await deps.registry.set({ agentId, environmentId, definitionHash });
-  return { agentId, environmentId, model };
+  return { agentId, environmentId, model, pinned: Boolean(pinnedAgent && pinnedEnvironment) };
+}
+
+/**
+ * True when the API refused a cached agent / environment because it no longer exists or was
+ * archived (e.g. from the Anthropic Console). Such ids can never be used again.
+ */
+export function isStalePlannerResourceError(err: unknown): boolean {
+  const status = (err as { status?: number } | null)?.status;
+  if (status === 404) return true;
+  if (status !== 400) return false;
+  const message = err instanceof Error ? err.message : '';
+  return message.includes('is archived');
 }
 
 /** Verifies the installing admin's BYOK Anthropic API key directly from the Admin Control Plane. */
@@ -465,34 +479,45 @@ export async function synthesizeGpuExecutionPlan(
   const deadline = Date.now() + (deps.timeoutMs ?? 240_000);
 
   try {
-    const { agentId, environmentId, model } = await ensurePlannerAgent(client, deps, ctx.config, apiKey);
+    let resolved = await ensurePlannerAgent(client, deps, ctx.config, apiKey);
+    const { model } = resolved;
 
     const repoUrl = ctx.config.projectRepoUrl?.trim();
     const mountRepository = isGithubRepo(repoUrl);
-    const session = await client.beta.sessions.create({
-      agent: agentId,
-      environment_id: environmentId,
-      title: `FrameGate plan · ${ctx.issueKey}`,
-      metadata: { issueKey: ctx.issueKey },
-      ...(mountRepository
-        ? {
-            resources: [
-              {
-                type: 'github_repository' as const,
-                url: (repoUrl as string).replace(/\.git\/?$/, ''),
-                mount_path: REPO_MOUNT_PATH,
-                ...(ctx.projectRepoToken ? { authorization_token: ctx.projectRepoToken } : {}),
-              },
-            ],
-          }
-        : {}),
-      initial_events: [
-        {
-          type: 'user.message',
-          content: [{ type: 'text', text: plannerUserMessage(ctx, mountRepository) }],
-        },
-      ],
-    });
+    const createSession = (agentId: string, environmentId: string) =>
+      client.beta.sessions.create({
+        agent: agentId,
+        environment_id: environmentId,
+        title: `FrameGate plan · ${ctx.issueKey}`,
+        metadata: { issueKey: ctx.issueKey },
+        ...(mountRepository
+          ? {
+              resources: [
+                {
+                  type: 'github_repository' as const,
+                  url: (repoUrl as string).replace(/\.git\/?$/, ''),
+                  mount_path: REPO_MOUNT_PATH,
+                  ...(ctx.projectRepoToken ? { authorization_token: ctx.projectRepoToken } : {}),
+                },
+              ],
+            }
+          : {}),
+        initial_events: [
+          {
+            type: 'user.message',
+            content: [{ type: 'text', text: plannerUserMessage(ctx, mountRepository) }],
+          },
+        ],
+      });
+    let session: Awaited<ReturnType<typeof createSession>>;
+    try {
+      session = await createSession(resolved.agentId, resolved.environmentId);
+    } catch (err) {
+      if (resolved.pinned || !isStalePlannerResourceError(err)) throw err;
+      console.warn('[FrameGate] Cached planner agent is unusable, provisioning a new one:', describePlannerError(err));
+      resolved = await ensurePlannerAgent(client, deps, ctx.config, apiKey, { discardCached: true });
+      session = await createSession(resolved.agentId, resolved.environmentId);
+    }
 
     // Poll the event log (plain request/response; no long-lived stream inside the Forge runtime).
     let submitted: { id: string; input: unknown } | undefined;

@@ -170,7 +170,7 @@ describe('FrameGate GCP Spot GPU Zero-Zombie TTL & HMAC Security', () => {
 type FakeEvent = Record<string, unknown>;
 
 /** In-memory stand-in for the Managed Agents API surface the planner uses. */
-function fakeAgentsClient(script: { events: FakeEvent[]; failCreate?: Error }) {
+function fakeAgentsClient(script: { events: FakeEvent[]; failCreate?: Error; failCreateFor?: Record<string, Error> }) {
   const calls = {
     agentsCreated: 0,
     environmentsCreated: 0,
@@ -194,6 +194,8 @@ function fakeAgentsClient(script: { events: FakeEvent[]; failCreate?: Error }) {
       sessions: {
         create: async (params: Record<string, unknown>) => {
           if (script.failCreate) throw script.failCreate;
+          const agentError = script.failCreateFor?.[params.agent as string];
+          if (agentError) throw agentError;
           calls.sessions.push(params);
           return { id: 'sesn_test' };
         },
@@ -303,6 +305,39 @@ describe('FrameGate Managed-Agent Intent Planner', () => {
     });
     assert.equal(calls.agentsCreated, 2);
     assert.equal(calls.environmentsCreated, 2);
+  });
+
+  it('provisions a new agent when the cached one was archived in the Anthropic account', async () => {
+    const archived = Object.assign(
+      new Error('400 {"type":"error","error":{"type":"invalid_request_error","message":"agent agent_test_1 is archived and cannot be used to create a session"}}'),
+      { status: 400 }
+    );
+    const { client, calls } = fakeAgentsClient({
+      events: [
+        {
+          type: 'agent.custom_tool_use',
+          id: 'sevt_1',
+          name: 'submit_gpu_plan',
+          input: { workloadKind: '3d-scene-benchmark', reasoningSteps: ['ok'] },
+        },
+      ],
+      failCreateFor: { agent_test_1: archived },
+    });
+    const registry = memoryRegistry();
+    const plan = await synthesizeGpuExecutionPlan(planCtx, { client, registry, env: {}, pollIntervalMs: 1 });
+    assert.equal(plan.plannerSessionId, 'sesn_test');
+    assert.equal(calls.agentsCreated, 2);
+    assert.equal(calls.environmentsCreated, 2);
+    assert.equal(registry.value?.agentId, 'agent_test_2');
+    assert.equal(calls.sessions[0].agent, 'agent_test_2');
+
+    // Unrelated API errors are not retried.
+    const other = fakeAgentsClient({ events: [], failCreate: Object.assign(new Error('400 bad input'), { status: 400 }) });
+    await assert.rejects(
+      synthesizeGpuExecutionPlan(planCtx, { client: other.client, registry: memoryRegistry(), env: {}, pollIntervalMs: 1 }),
+      (err: Error) => err instanceof PlannerError && /bad input/.test(err.message)
+    );
+    assert.equal(other.calls.agentsCreated, 1);
   });
 
   it('refuses to plan without an admin-configured ANTHROPIC_API_KEY (no keyword fallback)', async () => {
