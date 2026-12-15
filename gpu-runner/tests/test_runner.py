@@ -121,7 +121,7 @@ class DisplayTest(unittest.TestCase):
         conf = runner.xorg_nvidia_config("PCI:0@0:3:0", "1920x1080", ["/x/modules", "/usr/lib/xorg/modules"])
         self.assertIn('Driver "nvidia"', conf)
         self.assertIn('BusID "PCI:0@0:3:0"', conf)
-        self.assertIn('Option "UseDisplayDevice" "None"', conf)
+        self.assertNotIn("UseDisplayDevice", conf)
         self.assertIn("Virtual 1920 1080", conf)
         self.assertIn('ModulePath "/x/modules,/usr/lib/xorg/modules"', conf)
 
@@ -156,3 +156,22 @@ class DisplayTest(unittest.TestCase):
         self.assertIn("framegate-failure-out-candidate-godot.log", names)
         self.assertIn("framegate-failure-Xorg.99.log", names)
         self.assertTrue(all(a["kind"] == "logs" and a["mimeType"] == "text/plain" for a in arts))
+
+
+class NvidiaLibsTest(unittest.TestCase):
+    def test_only_missing_driver_libraries_are_copied(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            extract, lib_dir = pathlib.Path(tmp) / "x", pathlib.Path(tmp) / "lib"
+            extract.mkdir()
+            lib_dir.mkdir()
+            for name in ("libnvidia-tls.so.580.1", "libnvidia-glcore.so.580.1", "libnvidia-tls.so.570.0"):
+                (extract / name).write_text("new", encoding="utf-8")
+            (lib_dir / "libnvidia-glcore.so.580.1").write_text("host", encoding="utf-8")
+            saved = runner.subprocess.run
+            runner.subprocess.run = lambda *a, **k: None
+            try:
+                installed = runner._install_missing_nvidia_libs(extract, "580.1", lib_dir)
+            finally:
+                runner.subprocess.run = saved
+            self.assertEqual(installed, ["libnvidia-tls.so.580.1"])
+            self.assertEqual((lib_dir / "libnvidia-glcore.so.580.1").read_text(encoding="utf-8"), "host")

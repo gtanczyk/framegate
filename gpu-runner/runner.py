@@ -313,7 +313,11 @@ def nvidia_bus_id_to_xorg(pci_bus_id: str) -> str:
 
 
 def xorg_nvidia_config(bus_id: str, resolution: str, module_paths: list) -> str:
-    """Headless Xorg config on the NVIDIA driver: no monitor, one virtual screen."""
+    """
+    Headless Xorg config on the NVIDIA driver: no monitor, one virtual screen.
+    No UseDisplayDevice "None": datacenter GPUs without outputs (L4, T4) use the driver's virtual
+    display subsystem, which rejects that option ("not supported with virtual display").
+    """
     width, height = resolution.lower().split("x")
     return f"""Section "Files"
     ModulePath "{','.join(module_paths)}"
@@ -339,7 +343,6 @@ Section "Screen"
     Device "Device0"
     DefaultDepth 24
     Option "AllowEmptyInitialConfiguration" "true"
-    Option "UseDisplayDevice" "None"
     SubSection "Display"
         Depth 24
         Virtual {int(width)} {int(height)}
@@ -387,8 +390,29 @@ def _find_nvidia_x_modules(driver_version: str) -> pathlib.Path:
     glx = extract / f"libglxserver_nvidia.so.{driver_version}"
     if glx.is_file():
         shutil.copy(glx, target / "extensions" / "libglxserver_nvidia.so")
+    _install_missing_nvidia_libs(extract, driver_version)
     shutil.rmtree(extract, ignore_errors=True)
     return target
+
+
+def _install_missing_nvidia_libs(extract: pathlib.Path, driver_version: str,
+                                 lib_dir: pathlib.Path = pathlib.Path("/usr/lib/x86_64-linux-gnu")) -> list:
+    """
+    The container toolkit mounts the userspace libraries Vulkan needs, but not all of those the
+    X driver's GLX module links against (e.g. libnvidia-tls). Copy the missing ones from the
+    installer of the same driver version; libraries already mounted from the host are kept.
+    """
+    installed = []
+    for lib in sorted(extract.glob(f"libnvidia-*.so.{driver_version}")):
+        dest = lib_dir / lib.name
+        if dest.exists():
+            continue
+        shutil.copy(lib, dest)
+        installed.append(lib.name)
+    if installed:
+        subprocess.run(["ldconfig"], capture_output=True, timeout=60)
+        CONSOLE.log(f"Xorg: installed {len(installed)} NVIDIA libraries missing from the container mounts.")
+    return installed
 
 
 def _xorg_log_tail(lines: int = 12) -> str:
