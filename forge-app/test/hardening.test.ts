@@ -163,7 +163,7 @@ describe('FrameGate CPU tier (software Vulkan)', () => {
     assert.equal(disk.initializeParams.diskSizeGb, '30');
     const items = (payload.metadata as { items: Array<{ key: string; value: string }> }).items;
     assert.equal(items.some((i) => i.key === 'install-nvidia-driver'), false);
-    const script = items.find((i) => i.key === 'startup-script')?.value || '';
+    const script = items.find((i) => i.key === 'framegate-main')?.value || '';
     assert.doesNotMatch(script, /--gpus all/);
     assert.doesNotMatch(script, /nvidia-smi/);
     assert.match(script, /apt-get install -y -qq docker.io/);
@@ -185,7 +185,7 @@ describe('FrameGate runner time budget', () => {
       projectRepoToken: 'tok',
     });
     const items = (payload.metadata as { items: Array<{ key: string; value: string }> }).items;
-    const startup = items.find((i) => i.key === 'startup-script')?.value || '';
+    const startup = items.find((i) => i.key === 'framegate-main')?.value || '';
     const shutdown = items.find((i) => i.key === 'shutdown-script')?.value || '';
     assert.match(startup, /sleep \$\(\( 25 \* 60 - 75 \)\)/);
     assert.match(startup, /stage image-pull/);
@@ -307,5 +307,27 @@ describe('FrameGate serial digest', () => {
     assert.match(out, /stage: image-pull/);
     assert.doesNotMatch(out, /boot a/);
     assert.match(out, /late 29$/);
+  });
+});
+
+describe('FrameGate startup launcher', () => {
+  it('starts the host script from metadata in its own systemd unit, once', async () => {
+    const { STARTUP_LAUNCHER, buildSpotGpuInstancePayload } = await import('../src/gcp/computeClient');
+    const payload = buildSpotGpuInstancePayload({
+      config: { ...DEFAULT_GPU_CONFIG },
+      instanceName: 'fg-x',
+      runId: 'r',
+      issueKey: 'AG-10',
+      buildId: 'main',
+      sceneName: 's',
+      callbackUrl: 'https://x',
+      callbackSecret: 'sec',
+    });
+    const items = (payload.metadata as { items: Array<{ key: string; value: string }> }).items;
+    assert.equal(items.find((i) => i.key === 'startup-script')?.value, STARTUP_LAUNCHER);
+    assert.match(items.find((i) => i.key === 'framegate-main')?.value || '', /docker run/);
+    assert.match(STARTUP_LAUNCHER, /attributes\/framegate-main/);
+    assert.match(STARTUP_LAUNCHER, /systemd-run --unit=framegate-main/);
+    assert.match(STARTUP_LAUNCHER, /\/run\/framegate-launched/);
   });
 });

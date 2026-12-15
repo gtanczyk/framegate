@@ -201,6 +201,29 @@ export function runnerDiagMode(env: Record<string, string | undefined> = process
   return mode === 'gpu-probe' ? mode : '';
 }
 
+/**
+ * Startup script that runs the FrameGate host script (metadata key `framegate-main`) as its own
+ * transient systemd unit. Guest agents launch startup scripts more than once and stop the
+ * runner's unit after boot, killing a long-running script with it; the marker file makes the
+ * second launch a no-op.
+ */
+export const STARTUP_LAUNCHER = `#!/bin/bash
+serial() { echo "[framegate] $*" > /dev/ttyS0 2>/dev/null || true; }
+# mkdir is atomic: of two concurrent launches only one gets past this line.
+mkdir /run/framegate-launched 2>/dev/null || { serial "launcher: already started, skipping"; exit 0; }
+for i in 1 2 3 4 5; do
+  curl -sf -H 'Metadata-Flavor: Google' \\
+    http://metadata.google.internal/computeMetadata/v1/instance/attributes/framegate-main \\
+    -o /run/framegate-main.sh && break
+  sleep 2
+done
+chmod 700 /run/framegate-main.sh 2>/dev/null
+if [ ! -s /run/framegate-main.sh ]; then serial "launcher: could not read framegate-main from metadata"; exit 1; fi
+systemd-run --unit=framegate-main --collect -p KillMode=process /bin/bash /run/framegate-main.sh \\
+  && serial "launcher: started framegate-main unit" \\
+  || { serial "launcher: systemd-run failed, running inline"; nohup /bin/bash /run/framegate-main.sh >/dev/null 2>&1 & }
+`;
+
 export function buildRunnerStartupScript(params: {
   config: GpuConfig;
   runId: string;
@@ -383,7 +406,10 @@ export function buildSpotGpuInstancePayload(params: {
     metadata: {
       items: [
         ...(cpuTier ? [] : [{ key: 'install-nvidia-driver', value: 'True' }]),
-        { key: 'startup-script', value: startupScript },
+        // The GCE script runner stops its unit (and kills the script) shortly after boot on
+        // current guest agents, so the startup script only launches the real one in its own unit.
+        { key: 'startup-script', value: STARTUP_LAUNCHER },
+        { key: 'framegate-main', value: startupScript },
         { key: 'shutdown-script', value: SHUTDOWN_SCRIPT },
       ],
     },
