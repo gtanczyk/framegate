@@ -128,8 +128,30 @@ if ! nvidia-smi >/dev/null 2>&1; then
   report_failure "GPU VM booted but nvidia-smi is not available (driver missing on the boot image)."
   shutdown -h now; exit 1
 fi
+# Some GPU boot images ship the driver but not Docker / the NVIDIA container toolkit.
+export DEBIAN_FRONTEND=noninteractive
+if ! command -v docker >/dev/null 2>&1; then
+  for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq docker.io && break; sleep 5; done
+  systemctl start docker || true
+fi
+if ! command -v docker >/dev/null 2>&1; then
+  report_failure "GPU VM booted but Docker could not be installed."
+  shutdown -h now; exit 1
+fi
+if ! command -v nvidia-ctk >/dev/null 2>&1; then
+  curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+    | gpg --dearmor -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
+  curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
+    | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
+    > /etc/apt/sources.list.d/nvidia-container-toolkit.list
+  for i in 1 2 3; do apt-get update -qq && apt-get install -y -qq nvidia-container-toolkit && break; sleep 5; done
+fi
 if ! docker info 2>/dev/null | grep -qi nvidia; then
   nvidia-ctk runtime configure --runtime=docker >/dev/null 2>&1 && systemctl restart docker || true
+fi
+if ! docker info 2>/dev/null | grep -qi nvidia; then
+  report_failure "GPU VM booted but the NVIDIA container runtime is not available to Docker."
+  shutdown -h now; exit 1
 fi
 `;
 
@@ -205,8 +227,15 @@ report_failure() {
 }
 
 ${cpuTier ? CPU_HOST_SETUP : GPU_HOST_SETUP}
-if ! docker pull "$RUNNER_IMAGE"; then
-  report_failure "Could not pull runner image $RUNNER_IMAGE (is the package public / the name correct?)."
+pulled=0
+for i in 1 2 3; do
+  if pull_log=$(docker pull "$RUNNER_IMAGE" 2>&1); then pulled=1; break; fi
+  sleep 10
+done
+if [ "$pulled" -ne 1 ]; then
+  # Keep the JSON body valid: last line of docker's output, without quotes or backslashes.
+  pull_err=$(printf '%s' "$pull_log" | tail -n 1 | tr -d '"\\' | cut -c1-300)
+  report_failure "Could not pull runner image $RUNNER_IMAGE: $pull_err"
   shutdown -h now; exit 1
 fi
 
