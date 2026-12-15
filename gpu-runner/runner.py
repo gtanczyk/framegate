@@ -294,6 +294,10 @@ NVIDIA_X_MODULE_DIRS = (
     "/usr/lib64/xorg/modules/drivers",
     "/usr/lib/nvidia/xorg",
 )
+NVIDIA_ICD_MANIFESTS = (
+    "/usr/share/vulkan/icd.d/nvidia_icd.json",
+    "/etc/vulkan/icd.d/nvidia_icd.json",
+)
 NVIDIA_DRIVER_URLS = (
     "https://us.download.nvidia.com/tesla/{v}/NVIDIA-Linux-x86_64-{v}.run",
     "https://us.download.nvidia.com/XFree86/Linux-x86_64/{v}/NVIDIA-Linux-x86_64-{v}.run",
@@ -428,7 +432,10 @@ def _install_missing_nvidia_libs(extract: pathlib.Path, driver_version: str,
     installer of the same driver version; libraries already mounted from the host are kept.
     """
     installed = []
-    for lib in sorted(extract.glob(f"libnvidia-*.so.{driver_version}")):
+    # libGLX_nvidia is the Vulkan ICD itself: without it the loader silently falls back to llvmpipe.
+    libs = [p for pat in ("libnvidia-*.so.{v}", "libGLX_nvidia.so.{v}", "libEGL_nvidia.so.{v}")
+            for p in extract.glob(pat.format(v=driver_version))]
+    for lib in sorted(libs):
         dest = lib_dir / lib.name
         if dest.exists():
             continue
@@ -492,11 +499,46 @@ def start_nvidia_xorg(resolution: str) -> str:
         raise RunnerError(f"Xorg on the NVIDIA driver did not start within 30s: {_xorg_log_tail()}")
     _DISPLAY_STATE.update({"display": XORG_DISPLAY, "proc": proc})
     CONSOLE.log(f"Xorg {XORG_DISPLAY} started on NVIDIA driver {driver} (GPU {pci}).")
-    vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=30,
-                        env={**os.environ, "DISPLAY": XORG_DISPLAY}, errors="replace")
-    names = re.findall(r"deviceName\s*=\s*(.+)", vk.stdout)
-    CONSOLE.log(f"Vulkan devices on {XORG_DISPLAY}: {', '.join(n.strip() for n in names) or 'none'}")
+    _DISPLAY_STATE["vk_env"] = require_nvidia_vulkan(XORG_DISPLAY)
     return XORG_DISPLAY
+
+
+def nvidia_icd_manifest() -> str:
+    """The NVIDIA Vulkan ICD manifest: the toolkit-mounted one if present, else the image's own."""
+    for path in NVIDIA_ICD_MANIFESTS:
+        if pathlib.Path(path).is_file():
+            return path
+    raise RunnerError("NVIDIA GPU present but no NVIDIA Vulkan ICD manifest (nvidia_icd.json) in the container.")
+
+
+def _vulkan_devices(env: dict) -> tuple:
+    try:
+        vk = subprocess.run(["vulkaninfo", "--summary"], capture_output=True, text=True, timeout=60,
+                            env=env, errors="replace")
+    except subprocess.TimeoutExpired:
+        return [], "vulkaninfo timed out after 60s"
+    return [n.strip() for n in re.findall(r"deviceName\s*=\s*(.+)", vk.stdout)], vk.stdout + vk.stderr
+
+
+def require_nvidia_vulkan(display: str) -> dict:
+    """
+    Pins the Vulkan loader to the NVIDIA ICD and checks it enumerates the GPU. Without this a
+    broken NVIDIA ICD lets Godot fall back to Mesa llvmpipe, which renders a 1080p scene so slowly
+    that the run hits its timeout instead of reporting the real cause.
+    """
+    manifest = nvidia_icd_manifest()
+    vk_env = {"VK_DRIVER_FILES": manifest, "VK_ICD_FILENAMES": manifest}
+    env = {**os.environ, "DISPLAY": display, **vk_env}
+    names, _ = _vulkan_devices(env)
+    CONSOLE.log(f"Vulkan devices on {display} via {manifest}: {', '.join(names) or 'none'}")
+    if any("nvidia" in n.lower() for n in names):
+        return vk_env
+    _, debug = _vulkan_devices({**env, "VK_LOADER_DEBUG": "error,warn,driver"})
+    lines = [ln for ln in debug.splitlines() if re.search(r"error|warn|fail|libGLX|cannot|not found", ln, re.I)]
+    raise RunnerError(
+        f"NVIDIA Vulkan driver not usable in the container (Godot would fall back to llvmpipe); "
+        f"devices: {', '.join(names) or 'none'}; loader: {' | '.join(lines[-8:])[:600] or debug[-600:]}"
+    )
 
 
 def _display_setup(resolution: str) -> tuple:
@@ -504,7 +546,8 @@ def _display_setup(resolution: str) -> tuple:
     if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
         return [], {}
     if query_nvidia_smi():
-        return [], {"DISPLAY": start_nvidia_xorg(resolution)}
+        display = start_nvidia_xorg(resolution)
+        return [], {"DISPLAY": display, **_DISPLAY_STATE.get("vk_env", {})}
     # No NVIDIA GPU (CPU tier): Mesa lavapipe presents fine to a virtual framebuffer.
     if not shutil.which("xvfb-run"):
         raise RunnerError("No DISPLAY and xvfb-run is not installed; cannot create a render surface.")

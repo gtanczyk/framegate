@@ -164,7 +164,8 @@ class NvidiaLibsTest(unittest.TestCase):
             extract, lib_dir = pathlib.Path(tmp) / "x", pathlib.Path(tmp) / "lib"
             extract.mkdir()
             lib_dir.mkdir()
-            for name in ("libnvidia-tls.so.580.1", "libnvidia-glcore.so.580.1", "libnvidia-tls.so.570.0"):
+            for name in ("libnvidia-tls.so.580.1", "libnvidia-glcore.so.580.1", "libnvidia-tls.so.570.0",
+                         "libGLX_nvidia.so.580.1"):
                 (extract / name).write_text("new", encoding="utf-8")
             (lib_dir / "libnvidia-glcore.so.580.1").write_text("host", encoding="utf-8")
             saved = runner.subprocess.run
@@ -173,8 +174,36 @@ class NvidiaLibsTest(unittest.TestCase):
                 installed = runner._install_missing_nvidia_libs(extract, "580.1", lib_dir)
             finally:
                 runner.subprocess.run = saved
-            self.assertEqual(installed, ["libnvidia-tls.so.580.1"])
+            self.assertEqual(installed, ["libGLX_nvidia.so.580.1", "libnvidia-tls.so.580.1"])
             self.assertEqual((lib_dir / "libnvidia-glcore.so.580.1").read_text(encoding="utf-8"), "host")
+
+
+class NvidiaVulkanTest(unittest.TestCase):
+    def setUp(self):
+        self.saved = (runner.nvidia_icd_manifest, runner._vulkan_devices)
+        runner.nvidia_icd_manifest = lambda: "/etc/vulkan/icd.d/nvidia_icd.json"
+
+    def tearDown(self):
+        runner.nvidia_icd_manifest, runner._vulkan_devices = self.saved
+
+    def test_loader_is_pinned_to_the_nvidia_icd(self):
+        runner._vulkan_devices = lambda env: (["NVIDIA L4"], "")
+        env = runner.require_nvidia_vulkan(":99")
+        self.assertEqual(env["VK_DRIVER_FILES"], "/etc/vulkan/icd.d/nvidia_icd.json")
+        self.assertEqual(env["VK_ICD_FILENAMES"], "/etc/vulkan/icd.d/nvidia_icd.json")
+
+    def test_llvmpipe_only_fails_fast_with_loader_output(self):
+        calls = []
+
+        def fake(env):
+            calls.append(env.get("VK_LOADER_DEBUG"))
+            return ["llvmpipe (LLVM 20.1.2, 256 bits)"], "ERROR: libGLX_nvidia.so.0: cannot open shared object file"
+        runner._vulkan_devices = fake
+        with self.assertRaises(runner.RunnerError) as ctx:
+            runner.require_nvidia_vulkan(":99")
+        self.assertIn("llvmpipe", str(ctx.exception))
+        self.assertIn("libGLX_nvidia", str(ctx.exception))
+        self.assertEqual(calls, [None, "error,warn,driver"])
 
 
 class DeadlineTest(unittest.TestCase):
