@@ -1,0 +1,31 @@
+name: Forge Logs
+
+on:
+  workflow_dispatch:
+    inputs:
+      since:
+        description: "Okno logów (np. 30m, 2h)"
+        required: false
+        default: "2h"
+        type: string
+
+jobs:
+  logs:
+    runs-on: ubuntu-latest
+    env:
+      FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install Forge CLI
+        run: |
+          npm install -g @forge/cli@15 --omit=optional --no-audit --no-fund
+          forge settings set usage-analytics false
+      - name: Print Forge logs (development)
+        working-directory: forge-app
+        env:
+          SINCE: ${{ inputs.since || '2h' }}
+        run: forge logs --environment development --since "${SINCE}" --limit 1000 || forge logs -e development --since "${SINCE}"
