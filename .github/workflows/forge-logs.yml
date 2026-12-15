@@ -29,6 +29,7 @@ jobs:
         env:
           SINCE: ${{ inputs.since || '2h' }}
         run: |
-          forge logs --help | head -40
-          forge logs --non-interactive -e development --site tanczyk-26.atlassian.net --product jira \
-            --since "${SINCE}" --limit 1000 --verbose < /dev/null 2>&1 | tail -n 400
+          echo "=== webtrigger-handler ==="
+          (printf '\n\n'; sleep 60) | timeout 120 forge logs -e development -s "${SINCE}" -n 500 -f webtrigger-handler 2>&1 | tail -n 300 || true
+          echo "=== all functions ==="
+          (printf '\n\n'; sleep 60) | timeout 120 forge logs -e development -s "${SINCE}" -n 500 2>&1 | grep -iE "FrameGate|error|warn|callback|webtrigger" | tail -n 200 || true
