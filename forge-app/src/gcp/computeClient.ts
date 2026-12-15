@@ -247,6 +247,11 @@ export function buildRunnerStartupScript(params: {
 
   return `#!/bin/bash
 set -uo pipefail
+# Boot diagnostics on the serial console: FrameGate reads it while the VM lives, even if
+# nothing else (callback, Cloud Logging) gets out. Never print secrets here.
+serial() { echo "[framegate] $*" > /dev/ttyS0 2>/dev/null || true; }
+trap 'rc=$?; serial "startup script exit $rc at line $LINENO: \${BASH_COMMAND:0:160}"' EXIT
+serial "startup script started (bash \${BASH_VERSION:-?}, uid $(id -u))"
 # Hard TTL safety timer: the VM powers off even if the container hangs.
 nohup bash -c "sleep $(( ${ttlMinutes} * 60 )) && shutdown -h now" >/dev/null 2>&1 &
 
@@ -263,6 +268,7 @@ report_failure() {
   # The runner posts its own errors; this covers failures before it could start.
   [ -f /run/framegate-done ] && return 0
   touch /run/framegate-done
+  serial "reporting failure: \${1:0:300}"
   local body sig
   body=$(printf '{"runId":"%s","issueKey":"%s","error":"%s","vmTerminated":true}' "$RUN_ID" "$ISSUE_KEY" "$1")
   sig=$(printf '%s' "$body" | openssl dgst -sha256 -hmac "$CALLBACK_SECRET" | awk '{print $NF}')
@@ -270,7 +276,7 @@ report_failure() {
     -H "X-Framegate-Signature: $sig" --data-binary "$body" || true
 }
 
-stage() { echo "$1" > /run/framegate-stage; echo "[framegate] stage: $1"; }
+stage() { echo "$1" > /run/framegate-stage; echo "[framegate] stage: $1"; serial "stage: $1"; }
 
 # One line of recent log, safe inside the JSON string report_failure builds.
 log_tail() {
