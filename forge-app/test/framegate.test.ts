@@ -65,7 +65,7 @@ describe('FrameGate Polymorphic Verdict Evaluator & Binary Evidence Generator', 
     assert.equal(run.status, 'BLOCK');
     assert.ok(run.avgFps < DEFAULT_SLA.minAvgFps);
     assert.ok(run.shaderErrors > 0);
-    assert.equal(run.visualDiffPct, 34.8);
+    assert.equal(run.visualDiffPct, 32.31);
   });
 
   it('approves fix/water-ssr when all Confluence SLA targets pass and generates valid PNG bytes', () => {

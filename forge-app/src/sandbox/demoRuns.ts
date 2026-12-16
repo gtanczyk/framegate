@@ -35,7 +35,8 @@ export function buildArtifactsForPlan(params: {
   let visualDiffPct: number | undefined;
 
   if (requested.includes('screenshots') && workload !== 'cuda-compute') {
-    visualDiffPct = isRegression ? 34.8 : 0.14;
+    // Matches what the inspector heatmap measures on the bundled illustration frames.
+    visualDiffPct = isRegression ? 32.31 : 0;
     const pngBuffer = renderTelemetrySnapshotPng({
       isRegression,
       fpsSeries: fpsSeries.length > 0 ? fpsSeries : [metrics.avgFps],
