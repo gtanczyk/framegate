@@ -84,11 +84,9 @@ export function VisualDiffInspector({
   const captureW = run.renderDiff?.width ?? 1920;
   const captureH = run.renderDiff?.height ?? 1080;
 
-  const leftRenderSrc = isSimulated
-    ? isBlocked
-      ? './renders/harbor-clean.jpg'
-      : './renders/harbor-broken.jpg'
-    : realBaseline || '';
+  // Sandbox: the baseline is the clean frame; only a blocked run shows the broken candidate, so
+  // a passing run's heatmap agrees with its near-zero simulated diff.
+  const leftRenderSrc = isSimulated ? './renders/harbor-clean.jpg' : realBaseline || '';
   const rightRenderSrc = isSimulated
     ? isBlocked
       ? './renders/harbor-broken.jpg'
