@@ -1,0 +1,41 @@
+name: Forge Deploy (production)
+
+# Deploys the core app to the Forge production environment so it can be shared
+# through an installation link (Developer Console > Distribution). Installs nothing.
+on:
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      FORGE_EMAIL: ${{ secrets.FORGE_EMAIL }}
+      FORGE_API_TOKEN: ${{ secrets.FORGE_API_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Verify Forge secrets are set
+        run: |
+          if [[ -z "${FORGE_EMAIL}" || -z "${FORGE_API_TOKEN}" ]]; then
+            echo "::error::Missing FORGE_EMAIL or FORGE_API_TOKEN secrets"
+            exit 1
+          fi
+      - name: Install Forge CLI
+        run: |
+          npm install -g @forge/cli@15 --omit=optional --no-audit --no-fund
+          forge settings set usage-analytics false
+      - name: Build and test
+        working-directory: forge-app
+        run: |
+          npm install --no-audit --no-fund
+          npm run build:ui
+          npm run typecheck
+          npm test
+      - name: Deploy to Forge production
+        working-directory: forge-app
+        run: |
+          forge variables set --environment production FRAMEGATE_RUNNER_DIAG "off"
+          forge deploy --non-interactive --approve MAJOR_VERSION_RULE -e production \
+            || forge deploy --non-interactive -e production
