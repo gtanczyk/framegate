@@ -1,6 +1,7 @@
 // Harbor water surface. RAYMARCH_STEPS and the normal reconstruction are the
 // knobs a "regression" branch typically touches (more steps = slower frames,
 // broken normals = visible render diff).
+// Refactor only: no change to the rendered image or frame cost (FrameGate PASS demo).
 shader_type spatial;
 render_mode cull_disabled;
 
